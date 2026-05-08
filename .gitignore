@@ -1,0 +1,17 @@
+.env
+.venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+*.log
+uvicorn*.log
+deployhub-*.log
+
+.coverage
+htmlcov/
+
+*.db
+pg_data/

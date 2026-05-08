@@ -1,0 +1,185 @@
+@baseUrl = http://localhost:8012
+@appId = 00000000-0000-0000-0000-000000000000
+@user = mauri
+@role = admin
+
+### Basic health
+GET {{baseUrl}}/health
+
+### External dependency health
+GET {{baseUrl}}/api/system/health
+
+### Analyze repository with KubeForge
+POST {{baseUrl}}/api/analyze
+Content-Type: application/json
+
+{
+  "git_url": "https://gitlab.example.com/team/billing-api.git",
+  "branch": "main"
+}
+
+### Create application after review
+POST {{baseUrl}}/api/apps
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+{
+  "name": "billing-api",
+  "sid": "billing",
+  "source_git_url": "https://gitlab.example.com/team/billing-api.git",
+  "source_branch": "main",
+  "language": "python",
+  "framework": "fastapi",
+  "detected_port": 8000,
+  "kubeforge_session_id": "session-from-analyze"
+}
+
+### List applications
+GET {{baseUrl}}/api/apps
+
+### Applications summary
+GET {{baseUrl}}/api/apps/summary
+
+### Filter applications
+GET {{baseUrl}}/api/apps?q=billing&status=pending_review
+
+### Paginate applications
+GET {{baseUrl}}/api/apps?page=1&page_size=25
+
+### Get application details
+GET {{baseUrl}}/api/apps/{{appId}}
+
+### Update application metadata
+PATCH {{baseUrl}}/api/apps/{{appId}}
+Content-Type: application/json
+
+{
+  "source_branch": "main",
+  "detected_port": 8000,
+  "kubeforge_session_id": "session-from-analyze"
+}
+
+### Deployment preflight
+GET {{baseUrl}}/api/apps/{{appId}}/preflight
+
+### Delete local application record
+DELETE {{baseUrl}}/api/apps/{{appId}}
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+### List stored external credentials
+GET {{baseUrl}}/api/credentials
+
+### Save GitLab credentials
+PUT {{baseUrl}}/api/credentials/gitlab
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+{
+  "service": "gitlab",
+  "base_url": "https://gitlab.internal.test",
+  "token": "glpat-real-token",
+  "group_id": 123
+}
+
+### Save ArgoCD credentials
+PUT {{baseUrl}}/api/credentials/argocd
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+{
+  "service": "argocd",
+  "base_url": "https://argocd.internal.test",
+  "username": "admin",
+  "password": "argocd-password",
+  "verify_ssl": true
+}
+
+### Save Harbor credentials
+PUT {{baseUrl}}/api/credentials/harbor
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+{
+  "service": "harbor",
+  "base_url": "https://harbor.internal.test",
+  "username": "admin",
+  "password": "harbor-password",
+  "project": "deployhub"
+}
+
+### Save Rancher credentials
+PUT {{baseUrl}}/api/credentials/rancher
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+{
+  "service": "rancher",
+  "base_url": "https://rancher.internal.test",
+  "username": "admin",
+  "password": "rancher-password"
+}
+
+### Deploy application to DEV and prepare HOM/PRD
+POST {{baseUrl}}/api/apps/{{appId}}/deploy
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+{
+  "replicas": 1,
+  "port": 8000,
+  "env": {
+    "LOG_LEVEL": "info"
+  }
+}
+
+### Application status
+GET {{baseUrl}}/api/apps/{{appId}}/status
+
+### Application events
+GET {{baseUrl}}/api/apps/{{appId}}/events
+
+### Filter application events
+GET {{baseUrl}}/api/apps/{{appId}}/events?event_type=deploy&status=failed&page=1&page_size=25
+
+### Global events
+GET {{baseUrl}}/api/events?event_type=deploy&status=failed&page=1&page_size=25
+
+### List image versions from Harbor
+GET {{baseUrl}}/api/apps/{{appId}}/versions
+
+### Promote DEV to HOM
+POST {{baseUrl}}/api/apps/{{appId}}/promote/hom
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: developer
+
+{
+  "source_environment": "dev"
+}
+
+### Promote HOM to PRD
+POST {{baseUrl}}/api/apps/{{appId}}/promote/prd
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: {{role}}
+
+{
+  "source_environment": "hom"
+}
+
+### Rollback DEV to selected tag
+POST {{baseUrl}}/api/apps/{{appId}}/rollback/dev
+Content-Type: application/json
+X-DeployHub-User: {{user}}
+X-DeployHub-Role: developer
+
+{
+  "image_tag": "previous-tag"
+}

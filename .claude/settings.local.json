@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_gitlab_client.py --tb=short)",
+      "Bash(.venv/Scripts/python.exe -c ' *)",
+      "Bash(.venv/Scripts/python.exe)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_gitlab_client.py tests/test_orchestrator.py --tb=short)",
+      "Bash(.venv/Scripts/python.exe -m pytest --tb=short)",
+      "Bash(curl -s http://localhost:8011/api/system/health)",
+      "Bash(curl -s http://localhost:8011/api/apps/0a492d9d-898c-40c0-98d6-34fed22800d9)",
+      "Bash(docker compose *)",
+      "Bash(curl -s http://localhost:8012/api/apps/0a492d9d-898c-40c0-98d6-34fed22800d9)",
+      "Bash(curl -s http://localhost:8012/api/apps/0a492d9d-898c-40c0-98d6-34fed22800d9/events)",
+      "Bash(python -m json.tool)",
+      "Bash(curl -s -X POST http://localhost:8012/api/analyze -H 'Content-Type: application/json' -d '{\"git_url\":\"https://gitlab.10.1.7.47.sslip.io/teste-importar/newao.git\",\"branch\":\"main\"}')",
+      "Bash(curl -s -X POST http://localhost:8012/api/apps/0a492d9d-898c-40c0-98d6-34fed22800d9/deploy -H 'Content-Type: application/json' -d '{\"replicas\":1}' -w '\\\\nHTTP_STATUS=%{http_code}\\\\n')",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_orchestrator.py --tb=short)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_orchestrator.py --tb=short -p no:cacheprovider)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_orchestrator.py --tb=short --color=no)",
+      "Read(//tmp/**)",
+      "Bash(kill %1)",
+      "Bash(awk '{print $2}')",
+      "Bash(xargs -r kill)",
+      "Bash(.venv/Scripts/python.exe -m pytest --tb=short --color=no)"
+    ]
+  }
+}
