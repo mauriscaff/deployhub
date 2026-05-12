@@ -10,13 +10,15 @@ from app.db.base import Base
 from app.repositories.applications import ApplicationRepository
 from app.schemas.app import (
     ApplicationCreate,
+    ContinuousHealthcheckRequest,
     DeploymentValidations,
     DeployRequest,
     PromoteRequest,
     RollbackRequest,
+    RollbackTestRequest,
 )
 from app.schemas.credentials import CredentialResolved
-from app.services.gitlab_client import GitLabError
+from app.services.gitlab_client import GitLabError, GitLabMergeConflictError
 from app.services.kubeforge_client import KubeForgeError
 from app.services.orchestrator import DeploymentError, DeploymentOrchestrator
 from app.services.sealed_secrets import PlainSecretFoundError
@@ -77,6 +79,9 @@ class FakeGitLab:
         self.source_project_id = source_project_id
         self.commits: list[dict] = []
         self.created_projects: list[dict] = []
+        self.created_branches: list[dict] = []
+        self.deleted_branches: list[dict] = []
+        self.merged_branches: list[dict] = []
         self.group_projects: dict[str, dict] = {}
         self.project_variables: dict[int | str, dict[str, str]] = {}
         self.project_variable_options: dict[int | str, dict[str, dict]] = {}
@@ -208,6 +213,38 @@ class FakeGitLab:
     async def unprotect_branch(self, project_id: int | str, branch: str) -> dict:
         return {"project_id": project_id, "branch": branch, "status": "unprotected"}
 
+    async def create_branch(
+        self,
+        project_id: int | str,
+        branch: str,
+        ref: str = "main",
+    ) -> dict:
+        self.created_branches.append({"project_id": project_id, "branch": branch, "ref": ref})
+        return {"name": branch, "ref": ref}
+
+    async def delete_branch(self, project_id: int | str, branch: str) -> dict:
+        self.deleted_branches.append({"project_id": project_id, "branch": branch})
+        return {"project_id": project_id, "branch": branch, "status": "deleted"}
+
+    async def merge_branch(
+        self,
+        project_id: int | str,
+        source_branch: str,
+        target_branch: str = "main",
+        title: str | None = None,
+        remove_source_branch: bool = True,
+    ) -> dict:
+        self.merged_branches.append(
+            {
+                "project_id": project_id,
+                "source_branch": source_branch,
+                "target_branch": target_branch,
+                "title": title,
+                "remove_source_branch": remove_source_branch,
+            }
+        )
+        return {"merge": {"sha": "merge-sha"}}
+
     async def commit_files(
         self,
         project_id: int | str,
@@ -298,6 +335,23 @@ class FailingGitLab(PromotionGitLab):
         )
 
 
+class ExpiredTokenGitLab(FakeGitLab):
+    async def health(self) -> dict:
+        raise GitLabError("401 Unauthorized")
+
+
+class ConflictingGitOpsGitLab(FakeGitLab):
+    async def merge_branch(
+        self,
+        project_id: int | str,
+        source_branch: str,
+        target_branch: str = "main",
+        title: str | None = None,
+        remove_source_branch: bool = True,
+    ) -> dict:
+        raise GitLabMergeConflictError("Branch cannot be merged")
+
+
 class FakeArgoCD:
     def __init__(self) -> None:
         self.created_applications: list[dict] = []
@@ -324,12 +378,39 @@ class FakeArgoCD:
         return {"sync_status": "Synced", "health_status": "Healthy", "images": []}
 
 
+class UnhealthyArgoCD(FakeArgoCD):
+    async def get_status(self, name: str) -> dict:
+        return {"sync_status": "Synced", "health_status": "Degraded", "images": []}
+
+
 class FakeRancher:
     def __init__(self, existing_secret_keys: set[str] | None = None) -> None:
         self.namespaces: list[str] = []
         self.secret_values: dict[tuple[str, str], dict[str, str]] = {}
         self.dockerconfig_secrets: dict[tuple[str, str], dict[str, str]] = {}
         self.existing_secret_keys = existing_secret_keys or set()
+        self.runtime_snapshots: list[dict] = []
+        self.runtime_report: dict = {
+            "pods": [
+                {
+                    "name": "billing-api-7d9",
+                    "phase": "Running",
+                    "ready": True,
+                    "restart_count": 0,
+                    "logs": "",
+                }
+            ],
+            "services": [
+                {
+                    "name": "billing-api",
+                    "type": "ClusterIP",
+                    "cluster_ip": "10.43.10.20",
+                    "ports": [{"port": 80, "targetPort": 8000}],
+                    "selector": {"app": "billing-api"},
+                }
+            ],
+            "events": [],
+        }
 
     async def ensure_namespace(self, namespace: str) -> dict:
         self.namespaces.append(namespace)
@@ -377,10 +458,38 @@ class FakeRancher:
         }
         return {"namespace": namespace, "secret": name, "status": "updated"}
 
+    async def runtime_snapshot(
+        self,
+        namespace: str,
+        app_name: str,
+        tail_lines: int = 160,
+    ) -> dict:
+        self.runtime_snapshots.append(
+            {"namespace": namespace, "app_name": app_name, "tail_lines": tail_lines}
+        )
+        return self.runtime_report
+
 
 class FakeSecretSealer:
     async def seal(self, manifest: bytes) -> bytes:
         return b"apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\n"
+
+
+class FakeManifestValidator:
+    def __init__(self, ok: bool = True, logs: list[str] | None = None) -> None:
+        self.ok = ok
+        self.logs = logs or ["kubectl dry-run ok"]
+        self.validated_files: list[dict[str, bytes]] = []
+
+    def validate_files(self, files: dict[str, bytes]) -> object:
+        self.validated_files.append(dict(files))
+
+        class Result:
+            def __init__(self, ok: bool, logs: list[str]) -> None:
+                self.ok = ok
+                self.logs = logs
+
+        return Result(self.ok, self.logs)
 
 
 @pytest.fixture
@@ -401,11 +510,19 @@ def _build_orchestrator(
     gitlab: FakeGitLab | None = None,
     argocd: FakeArgoCD | None = None,
     harbor_image_pull_secret_name: str | None = None,
-    secret_sealer: FakeSecretSealer | None = None,
+    secret_sealer: FakeSecretSealer | None | bool = True,
     rancher: FakeRancher | None = None,
     ingress_domain: str | None = None,
     runtime_credentials: dict[str, CredentialResolved] | None = None,
+    manifest_validator: FakeManifestValidator | None = None,
 ) -> DeploymentOrchestrator:
+    resolved_secret_sealer = (
+        FakeSecretSealer()
+        if secret_sealer is True
+        else None
+        if secret_sealer is False
+        else secret_sealer
+    )
     return DeploymentOrchestrator(
         applications=repository,
         kubeforge=kubeforge or FakeKubeForge(),  # type: ignore[arg-type]
@@ -418,11 +535,12 @@ def _build_orchestrator(
         harbor_image_pull_secret_name=harbor_image_pull_secret_name,
         harbor_user="robot$ci",
         harbor_token="harbor-secret",
-        secret_sealer=secret_sealer,
+        secret_sealer=resolved_secret_sealer,
         rancher=rancher,  # type: ignore[arg-type]
         runtime_credentials=runtime_credentials,
         pipeline_wait_timeout_s=2,
         pipeline_poll_interval_s=0.0,
+        manifest_validator=manifest_validator or FakeManifestValidator(),  # type: ignore[arg-type]
     )
 
 
@@ -488,6 +606,11 @@ async def test_deploy_to_dev_runs_pipeline(repository: ApplicationRepository) ->
     assert gitlab.source_commit["actions_per_file"][".gitlab-ci.yml"] == "create"
 
     assert gitlab.gitops_commit is not None
+    assert gitlab.gitops_commit["branch"].startswith("deployhub/billing-api/deploy-")
+    assert gitlab.created_branches[-1]["ref"] == "main"
+    assert gitlab.merged_branches[-1]["source_branch"] == gitlab.gitops_commit["branch"]
+    assert gitlab.merged_branches[-1]["target_branch"] == "main"
+    assert gitlab.deleted_branches[-1]["branch"] == gitlab.gitops_commit["branch"]
     assert "k8s/deployment.yaml" in gitlab.gitops_commit["files"]
     assert b"revisionHistoryLimit: 1" in gitlab.gitops_commit["files"]["k8s/deployment.yaml"]
     assert "k8s/ingress.yaml" in gitlab.gitops_commit["files"]
@@ -540,6 +663,28 @@ async def test_deploy_to_dev_runs_pipeline(repository: ApplicationRepository) ->
 
 
 @pytest.mark.asyncio
+async def test_deploy_to_dev_blocks_when_gitlab_token_is_invalid(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    gitlab = ExpiredTokenGitLab()
+    orchestrator = _build_orchestrator(repository, gitlab=gitlab)
+
+    with pytest.raises(DeploymentError, match="gitlab token is invalid or expired"):
+        await orchestrator.deploy_to_dev(app, DeployRequest())
+
+    assert gitlab.commits == []
+    events = await repository.list_events(app.id)
+    failed_events = [
+        event
+        for event in events
+        if event.event_type == "credential_validation" and event.status == "failed"
+    ]
+    assert len(failed_events) == 1
+    assert "PUT /api/credentials/gitlab" in (failed_events[0].error_message or "")
+
+
+@pytest.mark.asyncio
 async def test_deploy_to_dev_uses_dev_fallback_artifacts_when_kubeforge_is_down(
     repository: ApplicationRepository,
 ) -> None:
@@ -565,6 +710,52 @@ async def test_deploy_to_dev_uses_dev_fallback_artifacts_when_kubeforge_is_down(
     assert b"name: billing-api" in gitlab.gitops_commit["files"]["k8s/deployment.yaml"]
     assert b"replicas: 2" in gitlab.gitops_commit["files"]["k8s/deployment.yaml"]
     assert "k8s/service.yaml" in gitlab.gitops_commit["files"]
+
+
+@pytest.mark.asyncio
+async def test_deploy_to_dev_updates_manifest_image_to_published_tag(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    kubeforge = FakeKubeForge(
+        {
+            "Dockerfile": "FROM python:3.12",
+            "k8s/deployment.yaml": """apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-api
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: harbor.example.com/deployhub/billing-api:dev
+""",
+            "k8s/chart/values.yaml": """image:
+  repository: harbor.example.com/deployhub/billing-api
+  tag: dev
+""",
+        }
+    )
+    gitlab = FakeGitLab()
+    orchestrator = _build_orchestrator(
+        repository,
+        kubeforge=kubeforge,
+        gitlab=gitlab,
+    )
+
+    await orchestrator.deploy_to_dev(app, DeployRequest(validations={"check_events": False}))
+
+    assert gitlab.gitops_commit is not None
+    deployment = gitlab.gitops_commit["files"]["k8s/deployment.yaml"]
+    values = gitlab.gitops_commit["files"]["k8s/chart/values.yaml"]
+    assert b"harbor.example.com/deployhub/billing-api:abc12345" in deployment
+    assert b"tag: abc12345" in values
+    events = await repository.list_events(app.id)
+    assert any(
+        event.event_type == "image_reference_update" and event.image_tag == "abc12345"
+        for event in events
+    )
 
 
 @pytest.mark.asyncio
@@ -1916,6 +2107,80 @@ async def test_deploy_to_dev_reuses_existing_gitops_project(
 
 
 @pytest.mark.asyncio
+async def test_deploy_to_dev_reports_gitops_merge_conflict(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    gitlab = ConflictingGitOpsGitLab()
+    orchestrator = _build_orchestrator(repository, gitlab=gitlab)
+
+    with pytest.raises(DeploymentError, match="Conflito ao atualizar o GitOps"):
+        await orchestrator.deploy_to_dev(app, DeployRequest(validations={"check_events": False}))
+
+    assert gitlab.gitops_commit is not None
+    assert gitlab.created_branches[-1]["branch"] == gitlab.gitops_commit["branch"]
+    assert gitlab.deleted_branches[-1]["branch"] == gitlab.gitops_commit["branch"]
+    failed_app = await repository.get_by_id(app.id)
+    assert failed_app is not None
+    assert failed_app.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_deploy_to_dev_validates_gitops_manifests_before_commit(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    gitlab = FakeGitLab()
+    validator = FakeManifestValidator()
+    orchestrator = _build_orchestrator(
+        repository,
+        gitlab=gitlab,
+        manifest_validator=validator,
+    )
+
+    await orchestrator.deploy_to_dev(app, DeployRequest(validations={"check_events": False}))
+
+    assert validator.validated_files
+    assert "k8s/deployment.yaml" in validator.validated_files[0]
+    assert gitlab.gitops_commit is not None
+    events = await repository.list_events(app.id)
+    assert any(
+        event.event_type == "manifest_validation" and event.status == "success"
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
+async def test_deploy_to_dev_blocks_gitops_commit_when_manifest_validation_fails(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    gitlab = FakeGitLab()
+    validator = FakeManifestValidator(
+        ok=False,
+        logs=["error: unable to recognize kind Deployment in version apps/v9"],
+    )
+    orchestrator = _build_orchestrator(
+        repository,
+        gitlab=gitlab,
+        manifest_validator=validator,
+    )
+
+    with pytest.raises(DeploymentError, match="Manifest validation failed before GitOps commit"):
+        await orchestrator.deploy_to_dev(app, DeployRequest(validations={"check_events": False}))
+
+    assert gitlab.gitops_commit is None
+    events = await repository.list_events(app.id)
+    failed_events = [
+        event
+        for event in events
+        if event.event_type == "manifest_validation" and event.status == "failed"
+    ]
+    assert len(failed_events) == 1
+    assert "apps/v9" in (failed_events[0].error_message or "")
+
+
+@pytest.mark.asyncio
 async def test_deploy_to_dev_refreshes_expired_kubeforge_session(
     repository: ApplicationRepository,
 ) -> None:
@@ -2090,6 +2355,185 @@ async def test_rollback_records_failed_event_when_gitlab_update_fails(
 
 
 @pytest.mark.asyncio
+async def test_rollback_test_applies_previous_image_verifies_and_restores(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    gitlab = PromotionGitLab()
+    argocd = FakeArgoCD()
+    rancher = FakeRancher()
+    orchestrator = _build_orchestrator(
+        repository,
+        gitlab=gitlab,
+        argocd=argocd,
+        rancher=rancher,
+    )
+    deployed = await orchestrator.deploy_to_dev(app, DeployRequest())
+    await orchestrator.promote(deployed.app, "hom", PromoteRequest(source_environment="dev"))
+
+    result = await orchestrator.test_rollback(
+        deployed.app,
+        "hom",
+        RollbackTestRequest(image_tag="v1"),
+    )
+
+    assert result.environment == "hom"
+    assert result.tested_image_tag == "v1"
+    assert result.restored_image_tag == "abc12345"
+    assert result.status == "success"
+    assert result.git_commit_sha == "commit-sha"
+    assert result.verification["runtime"]["ok"] is True
+    assert argocd.synced_applications[-2:] == [
+        {"name": "billing-hom", "prune": True},
+        {"name": "billing-hom", "prune": True},
+    ]
+    assert rancher.runtime_snapshots[-1] == {
+        "namespace": "billing-hom",
+        "app_name": "billing-api",
+        "tail_lines": 120,
+    }
+
+    test_commit = gitlab.commits[-2]
+    restore_commit = gitlab.commits[-1]
+    assert 'newTag: "v1"' in test_commit["files"]["overlays/hom/kustomization.yaml"]
+    assert 'newTag: "abc12345"' in restore_commit["files"]["overlays/hom/kustomization.yaml"]
+
+    events = await repository.list_events(app.id)
+    assert any(
+        event.event_type == "rollback_test"
+        and event.status == "success"
+        and event.image_tag == "v1"
+        for event in events
+    )
+    assert any(
+        event.event_type == "rollback_test_restore"
+        and event.status == "success"
+        and event.image_tag == "abc12345"
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
+async def test_rollback_test_records_failed_event_when_argocd_is_unhealthy(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    orchestrator = _build_orchestrator(
+        repository,
+        gitlab=PromotionGitLab(),
+        argocd=UnhealthyArgoCD(),
+    )
+    deployed = await orchestrator.deploy_to_dev(app, DeployRequest())
+
+    with pytest.raises(DeploymentError, match="ArgoCD rollback verification failed"):
+        await orchestrator.test_rollback(
+            deployed.app,
+            "dev",
+            RollbackTestRequest(image_tag="v1", restore_after_test=False),
+        )
+
+    events = await repository.list_events(app.id)
+    failed_events = [
+        event
+        for event in events
+        if event.event_type == "rollback_test" and event.status == "failed"
+    ]
+    assert len(failed_events) == 1
+    assert failed_events[0].environment == "dev"
+    assert failed_events[0].image_tag == "v1"
+
+
+@pytest.mark.asyncio
+async def test_continuous_healthcheck_syncs_argocd_and_checks_runtime(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    argocd = FakeArgoCD()
+    rancher = FakeRancher()
+    orchestrator = _build_orchestrator(
+        repository,
+        gitlab=PromotionGitLab(),
+        argocd=argocd,
+        rancher=rancher,
+    )
+    deployed = await orchestrator.deploy_to_dev(app, DeployRequest())
+    await orchestrator.promote(deployed.app, "hom", PromoteRequest(source_environment="dev"))
+
+    result = await orchestrator.continuous_healthcheck(
+        deployed.app,
+        "hom",
+        ContinuousHealthcheckRequest(iterations=2, interval_seconds=0),
+    )
+
+    assert result.environment == "hom"
+    assert result.status == "healthy"
+    assert result.simulated is False
+    assert len(result.checks) == 2
+    assert result.failures == []
+    assert argocd.synced_applications[-2:] == [
+        {"name": "billing-hom", "prune": True},
+        {"name": "billing-hom", "prune": True},
+    ]
+    assert rancher.runtime_snapshots[-1] == {
+        "namespace": "billing-hom",
+        "app_name": "billing-api",
+        "tail_lines": 120,
+    }
+    assert result.checks[-1]["runtime"]["services"][0]["name"] == "billing-api"
+    events = await repository.list_events(app.id)
+    assert any(
+        event.event_type == "continuous_healthcheck" and event.status == "success"
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
+async def test_continuous_healthcheck_records_alert_when_runtime_is_degraded(
+    repository: ApplicationRepository,
+) -> None:
+    app = await _create_app(repository)
+    rancher = FakeRancher()
+    orchestrator = _build_orchestrator(
+        repository,
+        gitlab=PromotionGitLab(),
+        rancher=rancher,
+    )
+    deployed = await orchestrator.deploy_to_dev(app, DeployRequest())
+    rancher.runtime_report = {
+        "pods": [
+            {
+                "name": "billing-api-7d9",
+                "phase": "Running",
+                "ready": False,
+                "restart_count": 5,
+                "state_reason": "CrashLoopBackOff",
+                "logs": "connection refused",
+            }
+        ],
+        "services": [],
+        "events": [{"reason": "BackOff", "message": "container keeps restarting"}],
+    }
+
+    result = await orchestrator.continuous_healthcheck(
+        deployed.app,
+        "dev",
+        ContinuousHealthcheckRequest(trigger_sync=False),
+    )
+
+    assert result.status == "degraded"
+    assert any("CrashLoopBackOff" in failure for failure in result.failures)
+    assert "No Kubernetes Service found for application." in result.failures
+    events = await repository.list_events(app.id)
+    failed_events = [
+        event
+        for event in events
+        if event.event_type == "continuous_healthcheck" and event.status == "failed"
+    ]
+    assert len(failed_events) == 1
+    assert "CrashLoopBackOff" in (failed_events[0].error_message or "")
+
+
+@pytest.mark.asyncio
 async def test_deploy_to_dev_marks_app_failed_when_secret_is_plain(
     repository: ApplicationRepository,
 ) -> None:
@@ -2099,6 +2543,7 @@ async def test_deploy_to_dev_marks_app_failed_when_secret_is_plain(
         kubeforge=FakeKubeForge(
             {"k8s/secret.yaml": "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\n"}
         ),
+        secret_sealer=False,
     )
 
     with pytest.raises(PlainSecretFoundError):
@@ -2110,7 +2555,7 @@ async def test_deploy_to_dev_marks_app_failed_when_secret_is_plain(
 
 
 @pytest.mark.asyncio
-async def test_deploy_to_dev_allows_plain_secret_when_explicit(
+async def test_deploy_to_dev_seals_plain_secret_even_when_plaintext_mode_is_explicit(
     repository: ApplicationRepository,
 ) -> None:
     app = await _create_app(repository)
@@ -2137,8 +2582,9 @@ async def test_deploy_to_dev_allows_plain_secret_when_explicit(
     )
 
     assert gitlab.gitops_commit is not None
-    assert b"kind: Secret" in gitlab.gitops_commit["files"]["k8s/secret.yaml"]
-    assert b"secret-value" in gitlab.gitops_commit["files"]["k8s/secret.yaml"]
+    assert gitlab.gitops_commit["files"]["k8s/secret.yaml"] == (
+        b"apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\n"
+    )
 
 
 @pytest.mark.asyncio

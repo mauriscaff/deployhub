@@ -28,9 +28,17 @@ async def seal_or_reject_kubernetes_secrets(
 
         if sealer is None:
             raise PlainSecretFoundError(
-                f"Refusing to commit plain Kubernetes Secret generated at '{path}'."
+                "Sealed Secrets are mandatory in DeployHub. Refusing to commit plain "
+                f"Kubernetes Secret at '{path}'. Configure kubeseal/KUBESEAL_BIN and "
+                "provide a Sealed Secrets public certificate if your cluster requires one."
             )
-        sealed_files[path] = await sealer.seal(content)
+        sealed = await sealer.seal(content)
+        if _contains_plain_secret(sealed):
+            raise SecretSealingError(
+                f"kubeseal output for '{path}' still contains kind: Secret. "
+                "Expected kind: SealedSecret before committing to GitOps."
+            )
+        sealed_files[path] = sealed
 
     return sealed_files
 
@@ -53,10 +61,16 @@ class KubesealSecretSealer:
                 check=True,
             )
         except FileNotFoundError as exc:
-            raise SecretSealingError("kubeseal binary was not found.") from exc
+            raise SecretSealingError(
+                "kubeseal binary was not found. Sealed Secrets are mandatory; "
+                "install kubeseal in the DeployHub runtime or set KUBESEAL_BIN."
+            ) from exc
         except subprocess.CalledProcessError as exc:
             error = exc.stderr.decode("utf-8", errors="replace").strip()
-            raise SecretSealingError(f"kubeseal failed: {error}") from exc
+            raise SecretSealingError(
+                "kubeseal failed while sealing a Kubernetes Secret. "
+                f"Secret was not committed to GitOps. Details: {error}"
+            ) from exc
 
         return result.stdout
 

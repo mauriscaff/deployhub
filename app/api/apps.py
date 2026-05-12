@@ -19,12 +19,14 @@ from app.schemas.app import (
     ApplicationRead,
     ApplicationStatusRead,
     ApplicationSummaryRead,
+    ApplicationUpdate,
     ClusterPodListRead,
     ClusterPodRead,
-    ApplicationUpdate,
+    ContinuousHealthcheckRequest,
+    ContinuousHealthcheckResponse,
+    DatabaseMigrationPlanRead,
     DeployContract,
     DeployContractRead,
-    DatabaseMigrationPlanRead,
     DeploymentEventListRead,
     DeploymentEventRead,
     DeploymentPreflightRead,
@@ -37,6 +39,8 @@ from app.schemas.app import (
     PromoteResponse,
     RollbackRequest,
     RollbackResponse,
+    RollbackTestRequest,
+    RollbackTestResponse,
     RuntimeSecretListRead,
     RuntimeSecretRead,
     RuntimeSecretUpsert,
@@ -45,8 +49,8 @@ from app.schemas.app import (
 from app.services.app_detection import detect_app_type
 from app.services.argocd_client import ArgoCDClient, ArgoCDError
 from app.services.circuit_breaker import build_observability_report, evaluate_runtime_circuit
-from app.services.deploy_profiles import SUPPORTED_DEPLOY_PROFILES
 from app.services.database_migration import build_database_migration_plan
+from app.services.deploy_profiles import SUPPORTED_DEPLOY_PROFILES
 from app.services.drift import build_drift_report
 from app.services.gitlab_client import GitLabClient
 from app.services.harbor_client import HarborClient
@@ -198,11 +202,7 @@ async def get_deployment_orchestrator(
         harbor_token=harbor_token,
         harbor_verify_ssl=harbor_verify_ssl,
         harbor_validate_image_exists=settings.harbor_validate_image_exists,
-        secret_sealer=(
-            KubesealSecretSealer(settings.kubeseal_cert_path, settings.kubeseal_bin)
-            if settings.sealed_secrets_enabled
-            else None
-        ),
+        secret_sealer=KubesealSecretSealer(settings.kubeseal_cert_path, settings.kubeseal_bin),
         rancher=(
             RancherClient(
                 rancher_credential.base_url,
@@ -838,11 +838,12 @@ async def get_deployment_preflight(
         warnings=warnings,
         env={
             "status": (
-                "plaintext GitOps secrets are explicitly allowed for this app"
+                "plaintext deploy env lab mode is enabled; plain Kubernetes Secret "
+                "manifests are still blocked and must be sealed with kubeseal"
                 if contract.allow_plaintext_gitops_secrets
                 else (
                     "deploy env is checked at runtime; sensitive keys must use "
-                    "Kubernetes Secret/SealedSecret"
+                    "Kubernetes SealedSecret"
                 )
             )
         },
@@ -1145,6 +1146,74 @@ async def rollback_application(
         environment=result.environment,
         image_tag=result.image_tag,
         git_commit_sha=result.git_commit_sha,
+    )
+
+
+@router.post(
+    "/{app_id}/rollback-test/{environment_name}",
+    response_model=RollbackTestResponse,
+)
+async def test_rollback_application(
+    app_id: UUID,
+    environment_name: str,
+    payload: RollbackTestRequest,
+    repository: Annotated[ApplicationRepository, Depends(get_application_repository)],
+    orchestrator: Annotated[DeploymentOrchestrator, Depends(get_deployment_orchestrator)],
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> RollbackTestResponse:
+    app = await repository.get_by_id(app_id)
+    if app is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found.")
+
+    payload.triggered_by = payload.triggered_by or current_user.username
+    try:
+        result = await orchestrator.test_rollback(app, environment_name, payload)
+    except DeploymentError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return RollbackTestResponse(
+        app=ApplicationRead.model_validate(result.app),
+        environment=result.environment,
+        tested_image_tag=result.tested_image_tag,
+        restored_image_tag=result.restored_image_tag,
+        status=result.status,
+        git_commit_sha=result.git_commit_sha,
+        verification=result.verification,
+    )
+
+
+@router.post(
+    "/{app_id}/healthcheck/{environment_name}",
+    response_model=ContinuousHealthcheckResponse,
+)
+async def continuous_healthcheck_application(
+    app_id: UUID,
+    environment_name: str,
+    payload: ContinuousHealthcheckRequest,
+    repository: Annotated[ApplicationRepository, Depends(get_application_repository)],
+    orchestrator: Annotated[DeploymentOrchestrator, Depends(get_deployment_orchestrator)],
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+    request: Request,
+) -> ContinuousHealthcheckResponse:
+    app = await repository.get_by_id(app_id)
+    if app is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found.")
+
+    if environment_name == "prd" and not payload.production_simulated:
+        require_admin(current_user, request.app.state.settings.auth_admin_roles)
+    payload.triggered_by = payload.triggered_by or current_user.username
+    try:
+        result = await orchestrator.continuous_healthcheck(app, environment_name, payload)
+    except DeploymentError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return ContinuousHealthcheckResponse(
+        app=ApplicationRead.model_validate(result.app),
+        environment=result.environment,
+        status=result.status,
+        simulated=result.simulated,
+        checks=result.checks,
+        failures=result.failures,
     )
 
 

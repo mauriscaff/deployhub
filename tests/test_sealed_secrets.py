@@ -14,6 +14,11 @@ class FakeSealer:
         return b"apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\n"
 
 
+class BrokenSealer:
+    async def seal(self, manifest: bytes) -> bytes:
+        return manifest
+
+
 @pytest.mark.asyncio
 async def test_seal_or_reject_blocks_plain_secret_without_sealer() -> None:
     files = {"k8s/secret.yaml": b"apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\n"}
@@ -29,6 +34,14 @@ async def test_seal_or_reject_replaces_plain_secret_when_sealer_exists() -> None
     sealed = await seal_or_reject_kubernetes_secrets(files, FakeSealer())
 
     assert sealed["k8s/secret.yaml"] == b"apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\n"
+
+
+@pytest.mark.asyncio
+async def test_seal_or_reject_rejects_sealer_output_that_is_still_plain_secret() -> None:
+    files = {"k8s/secret.yaml": b"apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\n"}
+
+    with pytest.raises(SecretSealingError, match="still contains kind: Secret"):
+        await seal_or_reject_kubernetes_secrets(files, BrokenSealer())
 
 
 @pytest.mark.asyncio

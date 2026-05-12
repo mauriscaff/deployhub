@@ -8,6 +8,10 @@ class GitLabError(RuntimeError):
     pass
 
 
+class GitLabMergeConflictError(GitLabError):
+    pass
+
+
 class GitLabClient:
     def __init__(
         self,
@@ -49,7 +53,12 @@ class GitLabClient:
             response = await client.post(
                 "/api/v4/projects",
                 headers=self._headers(),
-                json={"name": name, "namespace_id": namespace_id, "visibility": visibility},
+                json={
+                    "name": name,
+                    "namespace_id": namespace_id,
+                    "visibility": visibility,
+                    "initialize_with_readme": True,
+                },
             )
             self._raise_for_status(response)
             return response.json()
@@ -85,7 +94,11 @@ class GitLabClient:
                     return project
             return None
 
-    async def list_groups(self, min_access_level: int | None = None, per_page: int = 100) -> list[dict]:
+    async def list_groups(
+        self,
+        min_access_level: int | None = None,
+        per_page: int = 100,
+    ) -> list[dict]:
         groups: list[dict] = []
         page = 1
         async with httpx.AsyncClient(
@@ -97,7 +110,11 @@ class GitLabClient:
                 params: dict[str, int] = {"per_page": per_page, "page": page}
                 if min_access_level is not None:
                     params["min_access_level"] = min_access_level
-                response = await client.get("/api/v4/groups", headers=self._headers(), params=params)
+                response = await client.get(
+                    "/api/v4/groups",
+                    headers=self._headers(),
+                    params=params,
+                )
                 self._raise_for_status(response)
                 payload = response.json()
                 groups.extend(payload)
@@ -142,6 +159,86 @@ class GitLabClient:
             )
             self._raise_for_status(response)
             return response.json()
+
+    async def create_branch(
+        self,
+        project_id: int | str,
+        branch: str,
+        ref: str = "main",
+    ) -> dict:
+        project_ref = quote(str(project_id), safe="")
+        async with httpx.AsyncClient(
+            base_url=self.base_url,
+            verify=self.verify_ssl,
+            timeout=self.timeout,
+        ) as client:
+            response = await client.post(
+                f"/api/v4/projects/{project_ref}/repository/branches",
+                headers=self._headers(),
+                params={"branch": branch, "ref": ref},
+            )
+            self._raise_for_status(response)
+            return response.json()
+
+    async def delete_branch(self, project_id: int | str, branch: str) -> dict:
+        project_ref = quote(str(project_id), safe="")
+        branch_ref = quote(branch, safe="")
+        async with httpx.AsyncClient(
+            base_url=self.base_url,
+            verify=self.verify_ssl,
+            timeout=self.timeout,
+        ) as client:
+            response = await client.delete(
+                f"/api/v4/projects/{project_ref}/repository/branches/{branch_ref}",
+                headers=self._headers(),
+            )
+            if response.status_code == 404:
+                return {"project_id": str(project_id), "branch": branch, "status": "missing"}
+            self._raise_for_status(response)
+            return {"project_id": str(project_id), "branch": branch, "status": "deleted"}
+
+    async def merge_branch(
+        self,
+        project_id: int | str,
+        source_branch: str,
+        target_branch: str = "main",
+        title: str | None = None,
+        remove_source_branch: bool = True,
+    ) -> dict:
+        project_ref = quote(str(project_id), safe="")
+        async with httpx.AsyncClient(
+            base_url=self.base_url,
+            verify=self.verify_ssl,
+            timeout=self.timeout,
+        ) as client:
+            create_response = await client.post(
+                f"/api/v4/projects/{project_ref}/merge_requests",
+                headers=self._headers(),
+                json={
+                    "source_branch": source_branch,
+                    "target_branch": target_branch,
+                    "title": title or f"Merge {source_branch} into {target_branch}",
+                    "remove_source_branch": remove_source_branch,
+                    "squash": False,
+                },
+            )
+            if create_response.is_error:
+                self._raise_merge_error(create_response)
+            merge_request = create_response.json()
+            iid = merge_request["iid"]
+
+            merge_response = await client.put(
+                f"/api/v4/projects/{project_ref}/merge_requests/{iid}/merge",
+                headers=self._headers(),
+                json={
+                    "merge_commit_message": title
+                    or f"Merge {source_branch} into {target_branch}",
+                    "should_remove_source_branch": remove_source_branch,
+                },
+            )
+            if merge_response.is_error:
+                self._raise_merge_error(merge_response)
+            return {"merge_request": merge_request, "merge": merge_response.json()}
 
     async def unprotect_branch(self, project_id: int | str, branch: str) -> dict:
         project_ref = quote(str(project_id), safe="")
@@ -370,10 +467,27 @@ class GitLabClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            detail = None
-            try:
-                body = response.json()
-                detail = body.get("message") or body.get("error") or body.get("detail")
-            except ValueError:
-                detail = response.text
+            detail = GitLabClient._response_detail(response)
             raise GitLabError(str(detail or exc)) from exc
+
+    @staticmethod
+    def _raise_merge_error(response: httpx.Response) -> None:
+        detail = GitLabClient._response_detail(response)
+        message = str(detail or response.text or response.status_code)
+        normalized = message.lower()
+        if response.status_code in {405, 409} or any(
+            token in normalized for token in ("conflict", "merge conflicts", "cannot be merged")
+        ):
+            raise GitLabMergeConflictError(
+                "GitOps merge conflict while integrating temporary branch: "
+                f"{message}"
+            )
+        GitLabClient._raise_for_status(response)
+
+    @staticmethod
+    def _response_detail(response: httpx.Response) -> object:
+        try:
+            body = response.json()
+            return body.get("message") or body.get("error") or body.get("detail")
+        except ValueError:
+            return response.text

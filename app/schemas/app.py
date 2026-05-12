@@ -65,7 +65,10 @@ class DatabaseMigrationEndpoint(BaseModel):
     location: str = Field(
         default="unknown",
         max_length=120,
-        description="Where the database runs, for example vm, docker, kubernetes, managed, or unknown.",
+        description=(
+            "Where the database runs, for example vm, docker, kubernetes, "
+            "managed, or unknown."
+        ),
     )
     host: str | None = Field(default=None, max_length=255)
     port: int | None = Field(default=None, ge=1, le=65535)
@@ -389,6 +392,40 @@ class RollbackResponse(BaseModel):
     environment: str
     image_tag: str
     git_commit_sha: str | None = None
+
+
+class RollbackTestRequest(BaseModel):
+    image_tag: str | None = Field(default=None, min_length=1, max_length=160)
+    restore_after_test: bool = True
+    triggered_by: str | None = Field(default=None, max_length=120)
+
+
+class RollbackTestResponse(BaseModel):
+    app: ApplicationRead
+    environment: str
+    tested_image_tag: str
+    restored_image_tag: str | None = None
+    status: str
+    git_commit_sha: str | None = None
+    verification: dict = Field(default_factory=dict)
+
+
+class ContinuousHealthcheckRequest(BaseModel):
+    iterations: int = Field(default=1, ge=1, le=10)
+    interval_seconds: float = Field(default=0, ge=0, le=300)
+    trigger_sync: bool = True
+    production_simulated: bool = True
+    tail_lines: int = Field(default=120, ge=20, le=500)
+    triggered_by: str | None = Field(default=None, max_length=120)
+
+
+class ContinuousHealthcheckResponse(BaseModel):
+    app: ApplicationRead
+    environment: str
+    status: str
+    simulated: bool = False
+    checks: list[dict] = Field(default_factory=list)
+    failures: list[str] = Field(default_factory=list)
 
 
 class EnvironmentStatusRead(BaseModel):

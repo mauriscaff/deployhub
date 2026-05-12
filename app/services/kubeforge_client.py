@@ -1,5 +1,9 @@
 import httpx
 
+from app.services.observability import get_logger, log_event
+
+logger = get_logger(__name__)
+
 
 class KubeForgeError(RuntimeError):
     def __init__(self, message: str, *, unavailable: bool = False) -> None:
@@ -13,6 +17,7 @@ class KubeForgeClient:
         self.timeout = timeout
 
     async def analyze_git(self, git_url: str, branch: str = "main") -> dict:
+        log_event(logger, 20, "KubeForge analyze started", branch=branch, git_url=git_url)
         async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as client:
             try:
                 response = await client.post(
@@ -20,9 +25,19 @@ class KubeForgeClient:
                     json={"source_type": "git", "git_url": git_url, "branch": branch},
                 )
             except httpx.RequestError as exc:
+                log_event(logger, 40, "ALERT KubeForge analyze request failed", error=exc)
                 raise KubeForgeError(str(exc), unavailable=True) from exc
             self._raise_for_status(response)
-            return self._normalize_analysis(response.json())
+            result = self._normalize_analysis(response.json())
+            log_event(
+                logger,
+                20,
+                "KubeForge analyze completed",
+                session_id=result.get("session_id"),
+                framework=result.get("framework"),
+                language=result.get("language"),
+            )
+            return result
 
     async def health(self) -> dict:
         async with httpx.AsyncClient(base_url=self.base_url, timeout=10.0) as client:
@@ -34,21 +49,41 @@ class KubeForgeClient:
             return response.json()
 
     async def generate(self, session_id: str, config: dict) -> dict:
+        log_event(
+            logger,
+            20,
+            "KubeForge generate started",
+            session_id=session_id,
+            app_name=config.get("app_name"),
+            namespace=config.get("namespace"),
+        )
         async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as client:
             try:
                 response = await client.post("/generate", json={"session_id": session_id, **config})
             except httpx.RequestError as exc:
+                log_event(logger, 40, "ALERT KubeForge generate request failed", error=exc)
                 raise KubeForgeError(str(exc), unavailable=True) from exc
             self._raise_for_status(response)
-            return response.json()
+            result = response.json()
+            log_event(logger, 20, "KubeForge generate completed", session_id=session_id)
+            return result
 
     async def download_zip(self, session_id: str) -> bytes:
+        log_event(logger, 20, "KubeForge artifact download started", session_id=session_id)
         async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as client:
             try:
                 response = await client.post("/download", json={"session_id": session_id})
             except httpx.RequestError as exc:
+                log_event(logger, 40, "ALERT KubeForge download request failed", error=exc)
                 raise KubeForgeError(str(exc), unavailable=True) from exc
             self._raise_for_status(response)
+            log_event(
+                logger,
+                20,
+                "KubeForge artifact download completed",
+                session_id=session_id,
+                bytes=len(response.content),
+            )
             return response.content
 
     @staticmethod
@@ -73,4 +108,6 @@ class KubeForgeClient:
                 detail = body.get("detail")
             except ValueError:
                 detail = response.text
-            raise KubeForgeError(detail or str(exc)) from exc
+            message = detail or str(exc)
+            log_event(logger, 40, "ALERT KubeForge API returned error", error=message)
+            raise KubeForgeError(message) from exc

@@ -7,6 +7,10 @@ from urllib.parse import urljoin
 
 import httpx
 
+from app.services.observability import get_logger, log_event
+
+logger = get_logger(__name__)
+
 
 class RancherError(RuntimeError):
     pass
@@ -36,6 +40,14 @@ class RancherClient:
         app_name: str,
         tail_lines: int = 160,
     ) -> dict:
+        log_event(
+            logger,
+            20,
+            "Rancher runtime snapshot started",
+            namespace=namespace,
+            app=app_name,
+            tail_lines=tail_lines,
+        )
         token = await self._login()
         headers = {"Authorization": f"Bearer {token}"}
         async with httpx.AsyncClient(
@@ -47,6 +59,7 @@ class RancherClient:
             cluster = await self._first_cluster(client)
             cluster_id = cluster["id"]
             pods = await self._pods(client, cluster_id, namespace, app_name)
+            services = await self._services(client, cluster_id, namespace, app_name)
             events = await self._events(client, cluster_id, namespace, app_name)
             for pod in pods:
                 pod["logs"] = await self._pod_logs(
@@ -57,14 +70,39 @@ class RancherClient:
                     pod.get("container"),
                     tail_lines,
                 )
-            return {
+            for pod in pods:
+                log_event(
+                    logger,
+                    20,
+                    "Rancher pod status",
+                    namespace=namespace,
+                    pod=pod.get("name"),
+                    phase=pod.get("phase"),
+                    ready=pod.get("ready"),
+                    restarts=pod.get("restart_count"),
+                    image=pod.get("image"),
+                )
+            result = {
                 "cluster": {"id": cluster_id, "name": cluster.get("name")},
                 "namespace": namespace,
                 "pods": pods,
+                "services": services,
                 "events": events,
             }
+            log_event(
+                logger,
+                20,
+                "Rancher runtime snapshot completed",
+                namespace=namespace,
+                app=app_name,
+                pods=len(pods),
+                services=len(services),
+                events=len(events),
+            )
+            return result
 
     async def cluster_pods(self) -> dict:
+        log_event(logger, 20, "Rancher cluster pod inventory started")
         token = await self._login()
         headers = {"Authorization": f"Bearer {token}"}
         async with httpx.AsyncClient(
@@ -93,13 +131,21 @@ class RancherClient:
                 continue_token = payload.get("metadata", {}).get("continue")
                 if not continue_token:
                     break
-            pods.sort(key=lambda pod: (pod["namespace"], pod["app_name"] or pod["name"], pod["name"]))
+            pods.sort(
+                key=lambda pod: (
+                    pod["namespace"],
+                    pod["app_name"] or pod["name"],
+                    pod["name"],
+                )
+            )
+            log_event(logger, 20, "Rancher cluster pod inventory completed", pods=len(pods))
             return {
                 "cluster": {"id": cluster_id, "name": cluster.get("name")},
                 "pods": pods,
             }
 
     async def delete_namespace(self, namespace: str) -> dict:
+        log_event(logger, 20, "Rancher namespace delete started", namespace=namespace)
         token = await self._login()
         headers = {"Authorization": f"Bearer {token}"}
         async with httpx.AsyncClient(
@@ -115,6 +161,13 @@ class RancherClient:
             if response.status_code == 404:
                 return {"namespace": namespace, "status": "missing"}
             if response.status_code >= 400:
+                log_event(
+                    logger,
+                    40,
+                    "ALERT Rancher namespace delete failed",
+                    namespace=namespace,
+                    status=response.status_code,
+                )
                 raise RancherError(
                     f"Rancher namespace delete failed: {response.status_code} {response.text}"
                 )
@@ -166,6 +219,7 @@ class RancherClient:
             return {"name": name, "namespace": namespace, "status": "missing"}
 
     async def ensure_namespace(self, namespace: str) -> dict:
+        log_event(logger, 20, "Rancher namespace ensure started", namespace=namespace)
         token = await self._login()
         headers = {"Authorization": f"Bearer {token}"}
         async with httpx.AsyncClient(
@@ -178,8 +232,16 @@ class RancherClient:
             url = f"/k8s/clusters/{cluster['id']}/api/v1/namespaces/{namespace}"
             response = await client.get(url)
             if response.status_code == 200:
+                log_event(logger, 20, "Rancher namespace exists", namespace=namespace)
                 return {"namespace": namespace, "status": "exists"}
             if response.status_code != 404:
+                log_event(
+                    logger,
+                    40,
+                    "ALERT Rancher namespace read failed",
+                    namespace=namespace,
+                    status=response.status_code,
+                )
                 raise RancherError(
                     f"Rancher namespace read failed: {response.status_code} {response.text}"
                 )
@@ -192,9 +254,17 @@ class RancherClient:
                 },
             )
             if create.status_code >= 400 and create.status_code != 409:
+                log_event(
+                    logger,
+                    40,
+                    "ALERT Rancher namespace create failed",
+                    namespace=namespace,
+                    status=create.status_code,
+                )
                 raise RancherError(
                     f"Rancher namespace create failed: {create.status_code} {create.text}"
                 )
+            log_event(logger, 20, "Rancher namespace ensured", namespace=namespace)
             return {"namespace": namespace, "status": "created"}
 
     async def secret_keys(self, namespace: str, name: str) -> set[str]:
@@ -565,8 +635,14 @@ class RancherClient:
             if value is not None
         }
         container_statuses = status.get("containerStatuses", []) or []
-        restart_count = sum(int(container.get("restartCount") or 0) for container in container_statuses)
-        images = [str(container.get("image")) for container in container_statuses if container.get("image")]
+        restart_count = sum(
+            int(container.get("restartCount") or 0) for container in container_statuses
+        )
+        images = [
+            str(container.get("image"))
+            for container in container_statuses
+            if container.get("image")
+        ]
         ready_condition = next(
             (
                 condition
@@ -647,6 +723,42 @@ class RancherClient:
                 }
             )
         return events[-30:]
+
+    @staticmethod
+    async def _services(
+        client: httpx.AsyncClient,
+        cluster_id: str,
+        namespace: str,
+        app_name: str,
+    ) -> list[dict]:
+        response = await client.get(
+            f"/k8s/clusters/{cluster_id}/api/v1/namespaces/{namespace}/services"
+        )
+        if response.status_code >= 400:
+            return []
+        services = []
+        for item in response.json().get("items", []):
+            metadata = item.get("metadata", {}) or {}
+            spec = item.get("spec", {}) or {}
+            name = str(metadata.get("name") or "")
+            labels = metadata.get("labels") or {}
+            selector = spec.get("selector") or {}
+            if (
+                app_name not in name
+                and app_name not in labels.values()
+                and app_name not in selector.values()
+            ):
+                continue
+            services.append(
+                {
+                    "name": name,
+                    "type": spec.get("type"),
+                    "cluster_ip": spec.get("clusterIP"),
+                    "ports": spec.get("ports") or [],
+                    "selector": selector,
+                }
+            )
+        return services
 
     @staticmethod
     async def _pod_logs(

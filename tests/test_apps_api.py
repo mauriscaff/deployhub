@@ -601,7 +601,10 @@ def test_deployment_preflight_allows_required_secrets_in_plaintext_gitops_lab_mo
     body = response.json()
     assert body["ready"] is True, body
     assert body["blockers"] == []
-    assert body["env"]["status"] == "plaintext GitOps secrets are explicitly allowed for this app"
+    assert body["env"]["status"] == (
+        "plaintext deploy env lab mode is enabled; plain Kubernetes Secret "
+        "manifests are still blocked and must be sealed with kubeseal"
+    )
 
 
 def test_deployment_preflight_reports_missing_runtime_secrets_as_actionable_warning(
@@ -1133,6 +1136,90 @@ def test_rollback_application_endpoint(client: TestClient) -> None:
     assert body["environment"] == "dev"
     assert body["image_tag"] == "v1"
     assert body["git_commit_sha"] == "rollback-sha"
+
+
+def test_rollback_test_application_endpoint(client: TestClient) -> None:
+    class FakeOrchestrator:
+        async def test_rollback(self, app, environment_name: str, request):
+            from app.services.orchestrator import RollbackTestResult
+
+            app.status = "deployed"
+            return RollbackTestResult(
+                app=app,
+                environment=environment_name,
+                tested_image_tag=request.image_tag,
+                restored_image_tag="v2",
+                status="success",
+                git_commit_sha="rollback-test-sha",
+                verification={"argocd": {"sync_status": "Synced"}},
+            )
+
+    client.app.dependency_overrides[get_deployment_orchestrator] = lambda: FakeOrchestrator()
+    create_response = client.post(
+        "/api/apps",
+        json={
+            "name": "billing-api",
+            "sid": "billing",
+            "source_git_url": "https://gitlab.example.com/team/billing-api.git",
+            "kubeforge_session_id": "session-123",
+        },
+    )
+    app_id = create_response.json()["id"]
+
+    response = client.post(
+        f"/api/apps/{app_id}/rollback-test/hom",
+        json={"image_tag": "v1"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["environment"] == "hom"
+    assert body["tested_image_tag"] == "v1"
+    assert body["restored_image_tag"] == "v2"
+    assert body["status"] == "success"
+    assert body["git_commit_sha"] == "rollback-test-sha"
+    assert body["verification"] == {"argocd": {"sync_status": "Synced"}}
+
+
+def test_continuous_healthcheck_application_endpoint(client: TestClient) -> None:
+    class FakeOrchestrator:
+        async def continuous_healthcheck(self, app, environment_name: str, request):
+            from app.services.orchestrator import ContinuousHealthcheckResult
+
+            app.status = "deployed"
+            return ContinuousHealthcheckResult(
+                app=app,
+                environment=environment_name,
+                status="healthy",
+                simulated=False,
+                checks=[{"argocd": {"sync_status": "Synced"}, "runtime": {"services": []}}],
+                failures=[],
+            )
+
+    client.app.dependency_overrides[get_deployment_orchestrator] = lambda: FakeOrchestrator()
+    create_response = client.post(
+        "/api/apps",
+        json={
+            "name": "billing-api",
+            "sid": "billing",
+            "source_git_url": "https://gitlab.example.com/team/billing-api.git",
+            "kubeforge_session_id": "session-123",
+        },
+    )
+    app_id = create_response.json()["id"]
+
+    response = client.post(
+        f"/api/apps/{app_id}/healthcheck/hom",
+        json={"iterations": 1, "trigger_sync": True},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["environment"] == "hom"
+    assert body["status"] == "healthy"
+    assert body["simulated"] is False
+    assert body["failures"] == []
+    assert body["checks"][0]["argocd"]["sync_status"] == "Synced"
 
 
 def test_rollback_prd_requires_admin_when_auth_enabled(client: TestClient) -> None:

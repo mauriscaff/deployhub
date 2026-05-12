@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator, Generator
 
-import pytest
 import httpx
+import pytest
 import respx
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -132,6 +132,59 @@ def test_upsert_harbor_with_username_password(client: TestClient) -> None:
         "verify_ssl": True,
     }
     assert "harbor-password-value" not in response.text
+
+
+@respx.mock
+def test_verify_gitlab_credential_reports_valid_token(client: TestClient) -> None:
+    client.put(
+        "/api/credentials/gitlab",
+        json={
+            "service": "gitlab",
+            "base_url": "https://gitlab.internal.test",
+            "token": "glpat-real",
+            "group_id": 123,
+        },
+    )
+    respx.get("https://gitlab.internal.test/api/v4/user").mock(
+        return_value=httpx.Response(200, json={"username": "deployhub", "id": 7})
+    )
+
+    response = client.get("/api/credentials/gitlab/verify")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "service": "gitlab",
+        "status": "ok",
+        "source": "api",
+        "message": "gitlab credential is valid.",
+        "details": {"username": "deployhub", "id": 7},
+    }
+
+
+@respx.mock
+def test_verify_argocd_credential_reports_invalid_token_without_leaking_secret(
+    client: TestClient,
+) -> None:
+    client.put(
+        "/api/credentials/argocd",
+        json={
+            "service": "argocd",
+            "base_url": "https://argocd.internal.test",
+            "token": "expired-argocd-token",
+        },
+    )
+    respx.get("https://argocd.internal.test/api/v1/session/userinfo").mock(
+        return_value=httpx.Response(401, text="expired")
+    )
+
+    response = client.get("/api/credentials/argocd/verify")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["service"] == "argocd"
+    assert body["status"] == "invalid"
+    assert "PUT /api/credentials/argocd" in body["message"]
+    assert "expired-argocd-token" not in response.text
 
 
 def test_upsert_rancher_credential(client: TestClient) -> None:

@@ -18,7 +18,10 @@ class GitLabGroupConfigList(BaseModel):
     def validate_primary_group(self) -> "GitLabGroupConfigList":
         group_ids = {group.group_id for group in self.groups}
         if self.primary_group_id not in group_ids:
-            self.groups.insert(0, GitLabGroupConfig(group_id=self.primary_group_id, name="principal"))
+            self.groups.insert(
+                0,
+                GitLabGroupConfig(group_id=self.primary_group_id, name="principal"),
+            )
         return self
 
 
@@ -92,3 +95,11 @@ class CredentialResolved(BaseModel):
     base_url: str | None = None
     config: dict
     secrets: dict
+
+
+class CredentialVerificationRead(BaseModel):
+    service: str
+    status: str
+    source: str
+    message: str
+    details: dict = Field(default_factory=dict)

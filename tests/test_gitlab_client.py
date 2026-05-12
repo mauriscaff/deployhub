@@ -5,7 +5,7 @@ import httpx
 import pytest
 import respx
 
-from app.services.gitlab_client import GitLabClient, GitLabError
+from app.services.gitlab_client import GitLabClient, GitLabError, GitLabMergeConflictError
 
 
 @pytest.mark.asyncio
@@ -21,7 +21,8 @@ async def test_create_project_posts_to_gitlab_api() -> None:
     assert result["id"] == 123
     assert route.calls.last.request.headers["PRIVATE-TOKEN"] == "token"
     assert route.calls.last.request.read() == (
-        b'{"name":"billing-api","namespace_id":42,"visibility":"internal"}'
+        b'{"name":"billing-api","namespace_id":42,"visibility":"internal",'
+        b'"initialize_with_readme":true}'
     )
 
 
@@ -151,6 +152,58 @@ async def test_commit_files_uses_per_file_actions() -> None:
     body = json.loads(route.calls.last.request.content)
     actions = {a["file_path"]: a["action"] for a in body["actions"]}
     assert actions == {"Dockerfile": "update", ".gitlab-ci.yml": "create"}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_create_branch_posts_ref_to_gitlab() -> None:
+    route = respx.post(
+        "https://gitlab.example.com/api/v4/projects/41/repository/branches"
+    ).mock(return_value=httpx.Response(201, json={"name": "deployhub/app/deploy-1"}))
+    client = GitLabClient("https://gitlab.example.com", "token")
+
+    result = await client.create_branch(41, "deployhub/app/deploy-1", ref="main")
+
+    assert result == {"name": "deployhub/app/deploy-1"}
+    assert route.calls.last.request.url.params["branch"] == "deployhub/app/deploy-1"
+    assert route.calls.last.request.url.params["ref"] == "main"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_merge_branch_creates_and_accepts_merge_request() -> None:
+    create_route = respx.post("https://gitlab.example.com/api/v4/projects/41/merge_requests").mock(
+        return_value=httpx.Response(201, json={"iid": 7, "source_branch": "tmp"})
+    )
+    merge_route = respx.put(
+        "https://gitlab.example.com/api/v4/projects/41/merge_requests/7/merge"
+    ).mock(return_value=httpx.Response(200, json={"sha": "merge-sha"}))
+    client = GitLabClient("https://gitlab.example.com", "token")
+
+    result = await client.merge_branch(41, "tmp", target_branch="main", title="GitOps")
+
+    create_body = json.loads(create_route.calls.last.request.content)
+    merge_body = json.loads(merge_route.calls.last.request.content)
+    assert create_body["source_branch"] == "tmp"
+    assert create_body["target_branch"] == "main"
+    assert create_body["remove_source_branch"] is True
+    assert merge_body["should_remove_source_branch"] is True
+    assert result["merge"]["sha"] == "merge-sha"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_merge_branch_raises_conflict_error() -> None:
+    respx.post("https://gitlab.example.com/api/v4/projects/41/merge_requests").mock(
+        return_value=httpx.Response(201, json={"iid": 7})
+    )
+    respx.put("https://gitlab.example.com/api/v4/projects/41/merge_requests/7/merge").mock(
+        return_value=httpx.Response(409, json={"message": "Branch cannot be merged"})
+    )
+    client = GitLabClient("https://gitlab.example.com", "token")
+
+    with pytest.raises(GitLabMergeConflictError, match="GitOps merge conflict"):
+        await client.merge_branch(41, "tmp")
 
 
 @pytest.mark.asyncio

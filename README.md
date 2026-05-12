@@ -88,16 +88,19 @@ make compose-logs
 
 ## Sealed Secrets
 
-Por padrão, o backend recusa qualquer `kind: Secret` puro retornado pelo KubeForge antes de commitar
-no Git.
+O DeployHub exige Sealed Secrets para GitOps. Qualquer `kind: Secret` puro gerado pelo
+KubeForge ou pelo próprio DeployHub é bloqueado antes do commit no repositório GitOps.
+Quando há um sealer configurado, o backend chama `kubeseal --format yaml` automaticamente
+e só permite seguir se a saída for `kind: SealedSecret`.
 
-Para ativar cifragem real, disponibilize o binário `kubeseal` no container e configure:
+Disponibilize o binário `kubeseal` no container e configure:
 
 ```env
-SEALED_SECRETS_ENABLED=true
 KUBESEAL_BIN=kubeseal
 KUBESEAL_CERT_PATH=/path/to/pub-cert.pem
 ```
+
+`SEALED_SECRETS_ENABLED` é mantido apenas por compatibilidade e não libera Secret puro.
 
 ## Auth Interno
 
@@ -156,6 +159,19 @@ PUT /api/credentials/argocd
 PUT /api/credentials/harbor
 PUT /api/credentials/rancher
 ```
+
+Para validar se um token cadastrado ou vindo do `.env` ainda é aceito pela API externa:
+
+```text
+GET /api/credentials/gitlab/verify
+GET /api/credentials/argocd/verify
+GET /api/credentials/harbor/verify
+```
+
+O DeployHub também executa essa validação antes de iniciar deploy. Se GitLab, ArgoCD ou Harbor
+retornarem token inválido/expirado, o deploy é bloqueado antes de gerar manifests ou commits e um
+evento `credential_validation` é registrado com instrução de renovação via `PUT /api/credentials/*`
+ou atualização das variáveis no `.env`.
 
 GitLab ainda exige `Personal Access Token` e `group_id` para automação de criação/commit de repos.
 Usuário/senha do root pode ser útil para acessar a UI, mas não substitui o token da API.

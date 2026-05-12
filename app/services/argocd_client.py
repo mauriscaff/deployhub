@@ -1,5 +1,9 @@
 import httpx
 
+from app.services.observability import get_logger, log_event
+
+logger = get_logger(__name__)
+
 
 class ArgoCDError(RuntimeError):
     pass
@@ -39,7 +43,9 @@ class ArgoCDClient:
             detail = response.text.strip()
             if detail:
                 message = f"{exc.response.status_code} {exc.response.reason_phrase}: {detail}"
+                log_event(logger, 40, "ALERT ArgoCD API returned error", error=message)
                 raise ArgoCDError(message) from exc
+            log_event(logger, 40, "ALERT ArgoCD API returned error", error=exc)
             raise ArgoCDError(str(exc)) from exc
 
     async def health(self) -> dict:
@@ -97,6 +103,15 @@ class ArgoCDClient:
         destination_server: str = "https://kubernetes.default.svc",
         auto_sync: bool = False,
     ) -> dict:
+        log_event(
+            logger,
+            20,
+            "ArgoCD application upsert started",
+            app=name,
+            namespace=namespace,
+            path=path,
+            auto_sync=auto_sync,
+        )
         payload = self._build_application_payload(
             name=name,
             repo_url=repo_url,
@@ -119,7 +134,9 @@ class ArgoCDClient:
                 json=payload,
             )
             self._raise_for_status(response)
-            return response.json()
+            result = response.json()
+            log_event(logger, 20, "ArgoCD application upsert completed", app=name)
+            return result
 
     @staticmethod
     def _build_application_payload(
@@ -173,6 +190,7 @@ class ArgoCDClient:
         password: str | None = None,
         insecure: bool = False,
     ) -> dict:
+        log_event(logger, 20, "ArgoCD repository upsert started", repo=repo_url)
         payload: dict[str, object] = {
             "repo": repo_url,
             "type": "git",
@@ -194,11 +212,15 @@ class ArgoCDClient:
                 json=payload,
             )
             if response.status_code == 409:
+                log_event(logger, 20, "ArgoCD repository already exists", repo=repo_url)
                 return {"repo": repo_url, "status": "exists"}
             self._raise_for_status(response)
-            return response.json()
+            result = response.json()
+            log_event(logger, 20, "ArgoCD repository upsert completed", repo=repo_url)
+            return result
 
     async def get_status(self, name: str) -> dict:
+        log_event(logger, 20, "ArgoCD status read started", app=name)
         async with httpx.AsyncClient(
             base_url=self.base_url,
             verify=self.verify_ssl,
@@ -211,13 +233,24 @@ class ArgoCDClient:
             self._raise_for_status(response)
             data = response.json()
             status = data.get("status", {})
-            return {
+            result = {
                 "sync_status": status.get("sync", {}).get("status"),
                 "health_status": status.get("health", {}).get("status"),
                 "images": status.get("summary", {}).get("images", []),
             }
+            log_event(
+                logger,
+                20,
+                "ArgoCD status read completed",
+                app=name,
+                sync_status=result["sync_status"],
+                health_status=result["health_status"],
+                images=len(result["images"]),
+            )
+            return result
 
     async def sync(self, name: str, prune: bool = True) -> dict:
+        log_event(logger, 20, "ArgoCD sync started", app=name, prune=prune)
         async with httpx.AsyncClient(
             base_url=self.base_url,
             verify=self.verify_ssl,
@@ -229,7 +262,9 @@ class ArgoCDClient:
                 json={"prune": prune},
             )
             self._raise_for_status(response)
-            return response.json()
+            result = response.json()
+            log_event(logger, 20, "ArgoCD sync completed", app=name)
+            return result
 
     async def delete_application(self, name: str, cascade: bool = True) -> dict:
         headers = {**self._headers(), "Content-Type": "application/json"}

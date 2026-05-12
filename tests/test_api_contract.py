@@ -7,6 +7,7 @@ def test_openapi_contains_backend_contract_routes() -> None:
 
     expected_routes = {
         ("/health", "get"),
+        ("/api/metrics", "get"),
         ("/api/system/health", "get"),
         ("/api/analyze", "post"),
         ("/api/events", "get"),
@@ -17,15 +18,18 @@ def test_openapi_contains_backend_contract_routes() -> None:
         ("/api/apps/{app_id}", "delete"),
         ("/api/apps/{app_id}", "patch"),
         ("/api/apps/{app_id}/deploy", "post"),
+        ("/api/apps/{app_id}/healthcheck/{environment_name}", "post"),
         ("/api/apps/{app_id}/preflight", "get"),
         ("/api/apps/{app_id}/promote/{target_environment}", "post"),
         ("/api/apps/{app_id}/rollback/{environment_name}", "post"),
+        ("/api/apps/{app_id}/rollback-test/{environment_name}", "post"),
         ("/api/apps/{app_id}/versions", "get"),
         ("/api/apps/{app_id}/status", "get"),
         ("/api/apps/{app_id}/events", "get"),
         ("/api/credentials", "get"),
         ("/api/credentials/{service}", "put"),
         ("/api/credentials/{service}", "delete"),
+        ("/api/credentials/{service}/verify", "get"),
     }
 
     for path, method in expected_routes:

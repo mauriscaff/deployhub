@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     argocd_token: str | None = None
     argocd_verify_ssl: bool = True
 
-    sealed_secrets_enabled: bool = False
+    sealed_secrets_enabled: bool = True
     kubeseal_bin: str = "kubeseal"
     kubeseal_cert_path: str | None = None
 

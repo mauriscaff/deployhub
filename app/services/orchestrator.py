@@ -6,13 +6,20 @@ import time
 from dataclasses import dataclass
 from io import BytesIO
 from urllib.parse import urlparse
+from uuid import uuid4
 from zipfile import ZipFile
 
 import httpx
 
 from app.db.models import Application
 from app.repositories.applications import ApplicationRepository
-from app.schemas.app import DeployRequest, PromoteRequest, RollbackRequest
+from app.schemas.app import (
+    ContinuousHealthcheckRequest,
+    DeployRequest,
+    PromoteRequest,
+    RollbackRequest,
+    RollbackTestRequest,
+)
 from app.schemas.credentials import CredentialResolved
 from app.services.app_detection import detect_app_type
 from app.services.argocd_client import ArgoCDClient, ArgoCDError
@@ -45,10 +52,13 @@ from app.services.deploy_policy import (
     scan_sensitive_configmap_values,
 )
 from app.services.deploy_profiles import apply_deploy_profile
-from app.services.gitlab_client import GitLabClient, GitLabError
+from app.services.gitlab_client import GitLabClient, GitLabError, GitLabMergeConflictError
 from app.services.harbor_client import HarborClient
+from app.services.image_references import update_image_references
 from app.services.kubeforge_client import KubeForgeClient, KubeForgeError
 from app.services.kustomize_overlays import build_environment_overlays, build_ingress
+from app.services.manifest_validator import ManifestValidator
+from app.services.observability import get_logger, log_event, metrics
 from app.services.progressive_delivery import apply_progressive_strategy
 from app.services.rancher_client import RancherClient, RancherError
 from app.services.sealed_secrets import SecretSealer, seal_or_reject_kubernetes_secrets
@@ -56,6 +66,9 @@ from app.services.sealed_secrets import SecretSealer, seal_or_reject_kubernetes_
 
 class DeploymentError(RuntimeError):
     pass
+
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -89,6 +102,27 @@ class RollbackResult:
     git_commit_sha: str | None
 
 
+@dataclass(frozen=True)
+class RollbackTestResult:
+    app: Application
+    environment: str
+    tested_image_tag: str
+    restored_image_tag: str | None
+    status: str
+    git_commit_sha: str | None
+    verification: dict
+
+
+@dataclass(frozen=True)
+class ContinuousHealthcheckResult:
+    app: Application
+    environment: str
+    status: str
+    simulated: bool
+    checks: list[dict]
+    failures: list[str]
+
+
 class DeploymentOrchestrator:
     def __init__(
         self,
@@ -113,6 +147,7 @@ class DeploymentOrchestrator:
         harbor_validate_image_exists: bool = False,
         pipeline_wait_timeout_s: int = 600,
         pipeline_poll_interval_s: float = 5.0,
+        manifest_validator: ManifestValidator | None = None,
     ) -> None:
         self.applications = applications
         self.kubeforge = kubeforge
@@ -136,12 +171,15 @@ class DeploymentOrchestrator:
         self.harbor_validate_image_exists = harbor_validate_image_exists
         self.pipeline_wait_timeout_s = pipeline_wait_timeout_s
         self.pipeline_poll_interval_s = pipeline_poll_interval_s
+        self.manifest_validator = manifest_validator or ManifestValidator()
 
     async def deploy_to_dev(self, app: Application, request: DeployRequest) -> DeploymentResult:
         self._validate_deploy_request(request)
         if not app.kubeforge_session_id:
             raise DeploymentError("Application does not have a KubeForge session id.")
+        await self._validate_external_tokens_before_deploy(app)
 
+        deploy_started_at = metrics.deploy_started()
         previous_status = app.status
         namespace = request.namespace or f"{app.sid}-dev"
         runtime_secret_name = self._runtime_secret_name(app.sid)
@@ -153,6 +191,16 @@ class DeploymentOrchestrator:
         ingress_host = self._resolve_ingress_host(app.sid, request.ingress_host)
 
         app = await self.applications.mark_deploying(app)
+        log_event(
+            logger,
+            20,
+            "Deploy started",
+            app_id=app.id,
+            app=app.name,
+            sid=app.sid,
+            namespace=namespace,
+            source_branch=source_branch,
+        )
         await self.applications.record_event(
             app,
             environment_name="dev",
@@ -323,8 +371,7 @@ class DeploymentOrchestrator:
                         fastapi_entrypoint or "main:app",
                     ),
                 )
-            if not request.allow_plaintext_gitops_secrets:
-                files = await seal_or_reject_kubernetes_secrets(files, self.secret_sealer)
+            files = await seal_or_reject_kubernetes_secrets(files, self.secret_sealer)
             self._validate_environment_refs(
                 files,
                 set(effective_env) | set(request.secrets) | set(request.required_secrets),
@@ -453,19 +500,16 @@ class DeploymentOrchestrator:
                     env_name=json_password_env_name,
                     allow_ambiguous=True,
                 )
-            if runtime_secret_values and (
-                request.allow_plaintext_gitops_secrets or self.secret_sealer is not None
-            ):
+            if runtime_secret_values:
                 gitops_files = set_kubernetes_runtime_secret_manifest(
                     gitops_files,
                     runtime_secret_name,
                     runtime_secret_values,
                 )
-                if not request.allow_plaintext_gitops_secrets:
-                    gitops_files = await seal_or_reject_kubernetes_secrets(
-                        gitops_files,
-                        self.secret_sealer,
-                    )
+                gitops_files = await seal_or_reject_kubernetes_secrets(
+                    gitops_files,
+                    self.secret_sealer,
+                )
 
             await self._set_source_ci_variables(
                 source_project_id,
@@ -496,7 +540,7 @@ class DeploymentOrchestrator:
                 app, source_project_id, str(source_commit.get("id"))
             )
             dev_image_tag = self._commit_image_tag(source_commit)
-            await self._validate_image_tag_exists(image_repository, dev_image_tag)
+            await self._ensure_harbor_image_tag_available(app, image_repository, dev_image_tag)
             await self.applications.record_event(
                 app,
                 environment_name="dev",
@@ -516,6 +560,26 @@ class DeploymentOrchestrator:
                     },
                 )
             )
+            image_update = update_image_references(gitops_files, image_repository, dev_image_tag)
+            gitops_files = image_update.files
+            if image_update.changed_paths:
+                await self.applications.record_event(
+                    app,
+                    environment_name="dev",
+                    event_type="image_reference_update",
+                    status="success",
+                    image_tag=dev_image_tag,
+                    error_message=(
+                        "Referências de imagem atualizadas no GitOps: "
+                        f"{', '.join(image_update.changed_paths)}."
+                    ),
+                    git_commit_sha=source_commit.get("id"),
+                )
+            gitops_files = await seal_or_reject_kubernetes_secrets(
+                gitops_files,
+                self.secret_sealer,
+            )
+            await self._validate_gitops_manifests(app, gitops_files)
 
             gitops_project = await self._get_or_create_gitops_project(app.name)
             gitops_repo_url = gitops_project["http_url_to_repo"]
@@ -523,12 +587,22 @@ class DeploymentOrchestrator:
             gitops_actions = await self._actions_for_files(
                 gitops_project["id"], "main", gitops_files
             )
-            await self.gitlab.commit_files(
+            await self._commit_gitops_files_safely(
                 gitops_project["id"],
-                "main",
+                app.name,
+                "deploy",
                 "Initial GitOps artifacts",
                 gitops_files,
                 actions_per_file=gitops_actions,
+            )
+            metrics.phase("gitops_commit", "success")
+            log_event(
+                logger,
+                20,
+                "GitOps manifests committed",
+                app=app.name,
+                project_id=gitops_project["id"],
+                files=len(gitops_files),
             )
             await self.applications.record_event(
                 app,
@@ -547,6 +621,14 @@ class DeploymentOrchestrator:
 
             for environment in environments:
                 environment_argocd_app_name = str(environment["argocd_app_name"])
+                log_event(
+                    logger,
+                    20,
+                    "ArgoCD manifest application requested",
+                    app=environment_argocd_app_name,
+                    path=f"overlays/{environment['name']}",
+                    namespace=environment["namespace"],
+                )
                 await self.argocd.upsert_application(
                     name=environment_argocd_app_name,
                     repo_url=gitops_repo_url,
@@ -556,14 +638,36 @@ class DeploymentOrchestrator:
                 )
                 try:
                     await self._sync_argocd_application(environment_argocd_app_name)
+                    status_snapshot = await self._argocd_status_snapshot(
+                        environment_argocd_app_name
+                    )
+                    metrics.phase("argocd_sync", "success")
                     await self.applications.record_event(
                         app,
                         environment_name=str(environment["name"]),
                         event_type="argocd_sync",
                         status="success",
-                        error_message=f"ArgoCD sincronizou {environment_argocd_app_name}.",
+                        error_message=(
+                            f"ArgoCD sincronizou {environment_argocd_app_name}. "
+                            f"sync={status_snapshot.get('sync_status')} "
+                            f"health={status_snapshot.get('health_status')}."
+                        ),
                     )
                 except ArgoCDError as exc:
+                    metrics.phase("argocd_sync", "warning")
+                    metrics.alert(
+                        "argocd",
+                        "ArgoCD sync failed",
+                        app=environment_argocd_app_name,
+                        error=str(exc),
+                    )
+                    log_event(
+                        logger,
+                        40,
+                        "ALERT ArgoCD sync failed",
+                        app=environment_argocd_app_name,
+                        error=exc,
+                    )
                     await self.applications.record_event(
                         app,
                         environment_name=str(environment["name"]),
@@ -606,6 +710,16 @@ class DeploymentOrchestrator:
                     ),
                     git_commit_sha=source_commit.get("id"),
                 )
+            metrics.deploy_finished(deploy_started_at, success=True)
+            log_event(
+                logger,
+                20,
+                "Deploy completed",
+                app=app.name,
+                namespace=namespace,
+                gitops_repo=gitops_repo_url,
+                image_tag=dev_image_tag,
+            )
             return DeploymentResult(
                 app=materialized_app,
                 gitops_repo_url=gitops_repo_url,
@@ -613,6 +727,9 @@ class DeploymentOrchestrator:
                 namespace=namespace,
             )
         except (GitLabError, KubeForgeError, ArgoCDError) as exc:
+            metrics.deploy_finished(deploy_started_at, success=False, error=str(exc))
+            metrics.alert("deploy", "Deploy failed", app=app.name, error=str(exc))
+            log_event(logger, 40, "ALERT Deploy failed", app=app.name, error=exc)
             failed_status = (
                 previous_status
                 if previous_status in {"materialized", "image_published", "deployed"}
@@ -621,6 +738,9 @@ class DeploymentOrchestrator:
             await self.applications.mark_failed(app, str(exc), status=failed_status)
             raise DeploymentError(str(exc)) from exc
         except Exception as exc:
+            metrics.deploy_finished(deploy_started_at, success=False, error=str(exc))
+            metrics.alert("deploy", "Deploy failed", app=app.name, error=str(exc))
+            log_event(logger, 40, "ALERT Deploy failed", app=app.name, error=exc)
             failed_status = (
                 previous_status
                 if previous_status in {"materialized", "image_published", "deployed"}
@@ -670,9 +790,10 @@ class DeploymentOrchestrator:
                 target.namespace,
                 image_tag,
             )
-            commit = await self.gitlab.commit_files(
+            commit = await self._commit_gitops_files_safely(
                 app.gitlab_project_id,
-                "main",
+                app.name,
+                f"promote-{target_environment}",
                 f"Promote {app.name} to {target_environment.upper()}",
                 {overlay_path: overlay_content},
                 action="update",
@@ -727,9 +848,10 @@ class DeploymentOrchestrator:
                 environment.namespace,
                 request.image_tag,
             )
-            commit = await self.gitlab.commit_files(
+            commit = await self._commit_gitops_files_safely(
                 app.gitlab_project_id,
-                "main",
+                app.name,
+                f"rollback-{environment_name}",
                 f"Rollback {app.name} {environment_name.upper()} to {request.image_tag}",
                 {overlay_path: overlay_content},
                 action="update",
@@ -760,6 +882,273 @@ class DeploymentOrchestrator:
                 )
             raise
 
+    async def test_rollback(
+        self,
+        app: Application,
+        environment_name: str,
+        request: RollbackTestRequest,
+    ) -> RollbackTestResult:
+        tested_tag = request.image_tag
+        current_tag: str | None = None
+        git_commit_sha: str | None = None
+        try:
+            if environment_name not in {"dev", "hom"}:
+                raise DeploymentError("Rollback test can target only 'dev' or staging 'hom'.")
+            if not app.gitlab_project_id:
+                raise DeploymentError("Application does not have a GitLab project id.")
+            if not app.image_repository:
+                raise DeploymentError("Application does not have an image repository.")
+
+            environment = await self.applications.get_environment(app.id, environment_name)
+            if environment is None:
+                raise DeploymentError(f"Environment '{environment_name}' does not exist.")
+            current_tag = environment.current_image_tag
+            if not current_tag:
+                raise DeploymentError(
+                    f"Environment '{environment_name}' does not have a current image tag."
+                )
+
+            tested_tag = tested_tag or await self._previous_image_tag(app, current_tag)
+            if tested_tag == current_tag:
+                raise DeploymentError("Rollback test image tag must differ from current tag.")
+            await self._ensure_harbor_image_tag_available(app, app.image_repository, tested_tag)
+
+            await self.applications.record_event(
+                app,
+                environment_name=environment_name,
+                event_type="rollback_test",
+                status="started",
+                image_tag=tested_tag,
+                triggered_by=request.triggered_by,
+            )
+            commit = await self._apply_environment_image_overlay(
+                app,
+                environment_name,
+                environment.namespace,
+                tested_tag,
+                f"Test rollback {app.name} {environment_name.upper()} to {tested_tag}",
+            )
+            git_commit_sha = commit.get("id")
+            argocd_app_name = environment.argocd_app_name or f"{app.sid}-{environment_name}"
+            await self._sync_argocd_application(argocd_app_name)
+            verification = await self._verify_rollback_runtime(
+                app,
+                environment_name,
+                environment.namespace,
+                argocd_app_name,
+            )
+            await self.applications.record_event(
+                app,
+                environment_name=environment_name,
+                event_type="rollback_test",
+                status="success",
+                image_tag=tested_tag,
+                git_commit_sha=git_commit_sha,
+                triggered_by=request.triggered_by,
+            )
+            metrics.phase("rollback_test", "success")
+            log_event(
+                logger,
+                20,
+                "Rollback test succeeded",
+                app=app.name,
+                environment=environment_name,
+                image_tag=tested_tag,
+            )
+            return RollbackTestResult(
+                app=app,
+                environment=environment_name,
+                tested_image_tag=tested_tag,
+                restored_image_tag=current_tag if request.restore_after_test else None,
+                status="success",
+                git_commit_sha=git_commit_sha,
+                verification=verification,
+            )
+        except Exception as exc:
+            if environment_name in {"dev", "hom"}:
+                await self.applications.record_event(
+                    app,
+                    environment_name=environment_name,
+                    event_type="rollback_test",
+                    status="failed",
+                    image_tag=tested_tag,
+                    error_message=str(exc),
+                    git_commit_sha=git_commit_sha,
+                    triggered_by=request.triggered_by,
+                )
+            metrics.phase("rollback_test", "failed")
+            metrics.alert(
+                "rollback_test",
+                "Rollback test failed",
+                app=app.name,
+                environment=environment_name,
+                image_tag=tested_tag,
+                error=str(exc),
+            )
+            log_event(
+                logger,
+                40,
+                "ALERT Rollback test failed",
+                app=app.name,
+                environment=environment_name,
+                image_tag=tested_tag,
+                error=exc,
+            )
+            raise
+        finally:
+            if request.restore_after_test and current_tag and app.gitlab_project_id:
+                try:
+                    environment = await self.applications.get_environment(app.id, environment_name)
+                    if environment is not None:
+                        await self._apply_environment_image_overlay(
+                            app,
+                            environment_name,
+                            environment.namespace,
+                            current_tag,
+                            (
+                                f"Restore {app.name} {environment_name.upper()} "
+                                "after rollback test"
+                            ),
+                        )
+                        argocd_app_name = (
+                            environment.argocd_app_name or f"{app.sid}-{environment_name}"
+                        )
+                        await self._sync_argocd_application(argocd_app_name)
+                        await self.applications.record_event(
+                            app,
+                            environment_name=environment_name,
+                            event_type="rollback_test_restore",
+                            status="success",
+                            image_tag=current_tag,
+                            triggered_by=request.triggered_by,
+                        )
+                except Exception as restore_exc:
+                    metrics.alert(
+                        "rollback_test",
+                        "Rollback test restore failed",
+                        app=app.name,
+                        environment=environment_name,
+                        image_tag=current_tag,
+                        error=str(restore_exc),
+                    )
+                    log_event(
+                        logger,
+                        40,
+                        "ALERT Rollback test restore failed",
+                        app=app.name,
+                        environment=environment_name,
+                        image_tag=current_tag,
+                        error=restore_exc,
+                    )
+                    await self.applications.record_event(
+                        app,
+                        environment_name=environment_name,
+                        event_type="rollback_test_restore",
+                        status="failed",
+                        image_tag=current_tag,
+                        error_message=str(restore_exc),
+                        triggered_by=request.triggered_by,
+                    )
+
+    async def continuous_healthcheck(
+        self,
+        app: Application,
+        environment_name: str,
+        request: ContinuousHealthcheckRequest,
+    ) -> ContinuousHealthcheckResult:
+        if environment_name not in {"dev", "hom", "prd"}:
+            raise DeploymentError("Healthcheck environment must be 'dev', 'hom', or 'prd'.")
+        environment = await self.applications.get_environment(app.id, environment_name)
+        if environment is None:
+            raise DeploymentError(f"Environment '{environment_name}' does not exist.")
+        if not environment.argocd_app_name:
+            raise DeploymentError(f"Environment '{environment_name}' does not have an ArgoCD app.")
+
+        simulated = environment_name == "prd" and request.production_simulated
+        should_sync = request.trigger_sync and not simulated
+        checks: list[dict] = []
+        failures: list[str] = []
+        await self.applications.record_event(
+            app,
+            environment_name=environment_name,
+            event_type="continuous_healthcheck",
+            status="started",
+            image_tag=environment.current_image_tag,
+            triggered_by=request.triggered_by,
+        )
+        log_event(
+            logger,
+            20,
+            "Continuous healthcheck started",
+            app=app.name,
+            environment=environment_name,
+            namespace=environment.namespace,
+            iterations=request.iterations,
+            simulated=simulated,
+        )
+
+        for index in range(request.iterations):
+            if index and request.interval_seconds:
+                await asyncio.sleep(request.interval_seconds)
+            check = await self._run_healthcheck_probe(
+                app,
+                environment_name,
+                environment.namespace,
+                environment.argocd_app_name,
+                should_sync=should_sync,
+                tail_lines=request.tail_lines,
+                iteration=index + 1,
+            )
+            checks.append(check)
+            failures.extend(check["failures"])
+
+        status = "healthy" if not failures else "degraded"
+        event_status = "success" if status == "healthy" else "failed"
+        error_message = None if status == "healthy" else "; ".join(failures[:8])
+        await self.applications.record_event(
+            app,
+            environment_name=environment_name,
+            event_type="continuous_healthcheck",
+            status=event_status,
+            image_tag=environment.current_image_tag,
+            error_message=error_message,
+            triggered_by=request.triggered_by,
+        )
+        metrics.phase("continuous_healthcheck", event_status)
+        if failures:
+            metrics.alert(
+                "continuous_healthcheck",
+                "Continuous healthcheck failed",
+                app=app.name,
+                environment=environment_name,
+                failures=error_message,
+            )
+            log_event(
+                logger,
+                40,
+                "ALERT Continuous healthcheck failed",
+                app=app.name,
+                environment=environment_name,
+                failures=error_message,
+            )
+        else:
+            log_event(
+                logger,
+                20,
+                "Continuous healthcheck succeeded",
+                app=app.name,
+                environment=environment_name,
+                checks=len(checks),
+            )
+        return ContinuousHealthcheckResult(
+            app=app,
+            environment=environment_name,
+            status=status,
+            simulated=simulated,
+            checks=checks,
+            failures=failures,
+        )
+
     async def _resolve_source_project(self, app: Application) -> dict:
         if app.source_gitlab_project_id:
             project = await self.gitlab.find_project_by_path(app.source_gitlab_project_id)
@@ -786,9 +1175,9 @@ class DeploymentOrchestrator:
         try:
             return await self._generate_and_download(app.kubeforge_session_id, config)
         except KubeForgeError as exc:
-            if app.kubeforge_session_id.startswith("dev-fallback-") or self._is_git_clone_auth_error(
-                str(exc)
-            ):
+            if app.kubeforge_session_id.startswith(
+                "dev-fallback-"
+            ) or self._is_git_clone_auth_error(str(exc)):
                 return self._dev_fallback_artifacts(app, config)
             if not self._is_expired_kubeforge_session_error(str(exc)):
                 raise
@@ -909,6 +1298,88 @@ spec:
             actions[path] = "update" if existing else "create"
         return actions
 
+    async def _commit_gitops_files_safely(
+        self,
+        project_id: int | str,
+        app_name: str,
+        purpose: str,
+        commit_message: str,
+        files: dict[str, bytes | str],
+        action: str = "create",
+        actions_per_file: dict[str, str] | None = None,
+        target_branch: str = "main",
+    ) -> dict:
+        temp_branch = self._temporary_gitops_branch(app_name, purpose)
+        try:
+            await self.gitlab.create_branch(project_id, temp_branch, ref=target_branch)
+            commit = await self.gitlab.commit_files(
+                project_id,
+                temp_branch,
+                commit_message,
+                files,
+                action=action,
+                actions_per_file=actions_per_file,
+            )
+            await self.gitlab.merge_branch(
+                project_id,
+                temp_branch,
+                target_branch=target_branch,
+                title=commit_message,
+                remove_source_branch=True,
+            )
+            return commit
+        except GitLabMergeConflictError as exc:
+            raise DeploymentError(
+                "Conflito ao atualizar o GitOps: outra alteração chegou ao branch "
+                f"{target_branch} antes do merge da branch temporária {temp_branch}. "
+                "Reexecute o deploy após revisar o conflito no GitLab."
+            ) from exc
+        finally:
+            try:
+                await self.gitlab.delete_branch(project_id, temp_branch)
+            except GitLabError:
+                pass
+
+    async def _validate_gitops_manifests(
+        self,
+        app: Application,
+        gitops_files: dict[str, bytes],
+    ) -> None:
+        result = self.manifest_validator.validate_files(gitops_files)
+        logs = "\n".join(result.logs[-20:])
+        if result.ok:
+            metrics.phase("manifest_validation", "success")
+            log_event(
+                logger,
+                20,
+                "Manifest validation succeeded",
+                app=app.name,
+                files=len(gitops_files),
+            )
+            await self.applications.record_event(
+                app,
+                environment_name="dev",
+                event_type="manifest_validation",
+                status="success",
+                error_message="Manifestos GitOps validados com kubectl dry-run client.",
+            )
+            return
+
+        metrics.phase("manifest_validation", "failed")
+        metrics.alert("manifest_validation", "Manifest validation failed", app=app.name, logs=logs)
+        log_event(logger, 40, "ALERT Manifest validation failed", app=app.name, logs=logs)
+        await self.applications.record_event(
+            app,
+            environment_name="dev",
+            event_type="manifest_validation",
+            status="failed",
+            error_message=logs or "Manifest validation failed.",
+        )
+        raise DeploymentError(
+            "Manifest validation failed before GitOps commit:\n"
+            f"{logs or 'no validator output'}"
+        )
+
     async def _wait_for_source_pipeline(
         self,
         app: Application,
@@ -925,6 +1396,8 @@ spec:
             status="started",
             git_commit_sha=commit_sha,
         )
+        metrics.phase("image_build", "started")
+        log_event(logger, 20, "Source pipeline wait started", app=app.name, commit=commit_sha[:8])
 
         elapsed = 0.0
         step = max(self.pipeline_poll_interval_s, 0.01)
@@ -949,16 +1422,39 @@ spec:
                     )
 
                 if pipeline_status == "success":
+                    metrics.phase("image_build", "success")
+                    log_event(
+                        logger,
+                        20,
+                        "Source pipeline succeeded",
+                        app=app.name,
+                        commit=commit_sha[:8],
+                    )
                     return match
                 if pipeline_status in {"failed", "canceled", "skipped"}:
                     error_message = (
                         f"GitLab pipeline {pipeline_status} for commit {commit_sha[:8]}"
+                    )
+                    metrics.phase("image_build", "failed")
+                    metrics.alert("gitlab_pipeline", error_message, app=app.name)
+                    log_event(
+                        logger,
+                        40,
+                        "ALERT Source pipeline failed",
+                        app=app.name,
+                        status=pipeline_status,
                     )
                     raise DeploymentError(error_message)
                 if pipeline_status == "pending" and await self._pipeline_has_no_runner(
                     project_id,
                     match,
                 ):
+                    metrics.phase("image_build", "failed")
+                    metrics.alert(
+                        "gitlab_pipeline",
+                        "Pipeline pending without runner",
+                        app=app.name,
+                    )
                     raise DeploymentError(
                         f"GitLab pipeline pending without runner for commit {commit_sha[:8]}"
                     )
@@ -966,6 +1462,8 @@ spec:
             await asyncio.sleep(self.pipeline_poll_interval_s)
             elapsed += step
 
+        metrics.phase("image_build", "failed")
+        metrics.alert("gitlab_pipeline", "Pipeline wait timed out", app=app.name)
         raise DeploymentError(
             f"GitLab pipeline did not complete within {self.pipeline_wait_timeout_s}s"
             f" for commit {commit_sha[:8]}"
@@ -1327,12 +1825,56 @@ spec:
             f"{rendered}"
         )
 
-    async def _validate_image_tag_exists(self, image_repository: str, tag: str) -> None:
-        if not self.harbor_validate_image_exists:
-            return
-        if not self.harbor_user or not self.harbor_token:
-            raise DeploymentError("Harbor image validation is enabled but credentials are missing.")
+    async def _apply_environment_image_overlay(
+        self,
+        app: Application,
+        environment_name: str,
+        namespace: str,
+        image_tag: str,
+        commit_message: str,
+    ) -> dict:
+        if not app.gitlab_project_id:
+            raise DeploymentError("Application does not have a GitLab project id.")
+        if not app.image_repository:
+            raise DeploymentError("Application does not have an image repository.")
+        overlay_path = f"overlays/{environment_name}/kustomization.yaml"
+        overlay_content = self._promotion_overlay(
+            app.image_repository,
+            namespace,
+            image_tag,
+        )
+        return await self._commit_gitops_files_safely(
+            app.gitlab_project_id,
+            app.name,
+            f"rollback-test-{environment_name}",
+            commit_message,
+            {overlay_path: overlay_content},
+            action="update",
+        )
 
+    async def _previous_image_tag(self, app: Application, current_tag: str) -> str:
+        if not app.image_repository:
+            raise DeploymentError("Application does not have an image repository.")
+        if not self.harbor_user or not self.harbor_token:
+            raise DeploymentError("Harbor credentials are required to discover previous tags.")
+        project, repository = self._harbor_project_repository(app.image_repository)
+        harbor = HarborClient(
+            self.harbor_url,
+            self.harbor_user,
+            self.harbor_token,
+            verify_ssl=self.harbor_verify_ssl,
+            timeout=15.0,
+        )
+        tags = await harbor.list_tags(project, repository)
+        for item in tags:
+            tag = item.get("tag")
+            if tag and tag != current_tag:
+                return str(tag)
+        raise DeploymentError(
+            f"Could not find a previous Harbor tag for {app.image_repository}."
+        )
+
+    def _harbor_project_repository(self, image_repository: str) -> tuple[str, str]:
         host = self._harbor_host()
         repository_path = image_repository
         if repository_path.startswith(f"{host}/"):
@@ -1342,6 +1884,70 @@ spec:
                 f"Invalid image repository for Harbor validation: {image_repository}"
             )
         project, repository = repository_path.split("/", 1)
+        return project, repository
+
+    async def _validate_external_tokens_before_deploy(self, app: Application) -> None:
+        failures: list[str] = []
+        for service, client in (("gitlab", self.gitlab), ("argocd", self.argocd)):
+            health = getattr(client, "health", None)
+            if health is None:
+                continue
+            try:
+                await health()
+            except Exception as exc:
+                failures.append(self._token_failure_message(service, exc))
+
+        if self.harbor_validate_image_exists:
+            if not self.harbor_user or not self.harbor_token:
+                failures.append(
+                    "Harbor token is missing. Renew it through PUT /api/credentials/harbor "
+                    "or update HARBOR_ROBOT_USER/HARBOR_ROBOT_TOKEN in .env."
+                )
+            else:
+                try:
+                    await HarborClient(
+                        self.harbor_url,
+                        self.harbor_user,
+                        self.harbor_token,
+                        verify_ssl=self.harbor_verify_ssl,
+                        timeout=10.0,
+                    ).health()
+                except Exception as exc:
+                    failures.append(self._token_failure_message("harbor", exc))
+
+        if not failures:
+            metrics.phase("credential_validation", "success")
+            log_event(logger, 20, "Credential validation succeeded", app=app.name)
+            return
+
+        message = "Credential validation failed before deploy: " + "; ".join(failures)
+        await self.applications.record_event(
+            app,
+            environment_name="dev",
+            event_type="credential_validation",
+            status="failed",
+            error_message=message,
+        )
+        metrics.phase("credential_validation", "failed")
+        metrics.alert("credentials", "Credential validation failed", app=app.name, error=message)
+        log_event(logger, 40, "ALERT Credential validation failed", app=app.name, error=message)
+        raise DeploymentError(message)
+
+    @staticmethod
+    def _token_failure_message(service: str, exc: Exception) -> str:
+        return (
+            f"{service} token is invalid or expired. Renew it through "
+            f"PUT /api/credentials/{service} or update the corresponding .env variables. "
+            f"Cause: {exc}"
+        )
+
+    async def _validate_image_tag_exists(self, image_repository: str, tag: str) -> None:
+        if not self.harbor_validate_image_exists:
+            return
+        if not self.harbor_user or not self.harbor_token:
+            raise DeploymentError("Harbor image validation is enabled but credentials are missing.")
+
+        project, repository = self._harbor_project_repository(image_repository)
         harbor = HarborClient(
             self.harbor_url,
             self.harbor_user,
@@ -1363,6 +1969,41 @@ spec:
         raise DeploymentError(
             f"Image tag not found in Harbor: {image_repository}:{tag}. {last_error or ''}".strip()
         )
+
+    async def _ensure_harbor_image_tag_available(
+        self,
+        app: Application,
+        image_repository: str,
+        tag: str,
+    ) -> None:
+        try:
+            await self._validate_image_tag_exists(image_repository, tag)
+        except Exception as exc:
+            metrics.alert(
+                "harbor",
+                "Image tag unavailable",
+                image=f"{image_repository}:{tag}",
+                error=str(exc),
+            )
+            log_event(
+                logger,
+                40,
+                "ALERT Harbor image tag unavailable",
+                image=f"{image_repository}:{tag}",
+                error=exc,
+            )
+            await self.applications.record_event(
+                app,
+                environment_name="dev",
+                event_type="image_publish",
+                status="failed",
+                image_tag=tag,
+                error_message=(
+                    "Tag da imagem indisponível no Harbor; GitOps não será atualizado: "
+                    f"{image_repository}:{tag}. {exc}"
+                ),
+            )
+            raise
 
     async def _run_post_deploy_validations(
         self,
@@ -1429,9 +2070,33 @@ spec:
             try:
                 snapshot = await self.rancher.runtime_snapshot(namespace, app_sid, tail_lines=120)
             except RancherError as exc:
+                metrics.alert(
+                    "rancher",
+                    "Runtime snapshot failed",
+                    namespace=namespace,
+                    error=str(exc),
+                )
+                log_event(
+                    logger,
+                    40,
+                    "ALERT Rancher runtime snapshot failed",
+                    namespace=namespace,
+                    error=exc,
+                )
                 raise DeploymentError(f"Runtime validation failed through Rancher: {exc}") from exc
             report = evaluate_runtime_circuit(snapshot)
             last_report = report
+            for pod in snapshot.get("pods") or []:
+                log_event(
+                    logger,
+                    20,
+                    "Deploy pod status",
+                    namespace=namespace,
+                    pod=pod.get("name"),
+                    phase=pod.get("phase"),
+                    ready=pod.get("ready"),
+                    restarts=pod.get("restart_count"),
+                )
             if report["ok"]:
                 logs = "\n".join(
                     str(pod.get("logs") or "") for pod in snapshot.get("pods") or []
@@ -1441,12 +2106,38 @@ spec:
                     logs,
                     flags=re.IGNORECASE,
                 ):
+                    metrics.alert(
+                        "runtime",
+                        "Runtime log error pattern matched",
+                        namespace=namespace,
+                    )
+                    log_event(
+                        logger,
+                        40,
+                        "ALERT Runtime log error pattern matched",
+                        namespace=namespace,
+                    )
                     raise DeploymentError(
                         "Runtime validation failed: log error pattern matched."
                     )
+                metrics.phase("runtime_validation", "success")
                 return
             await asyncio.sleep(5)
         breaches = ", ".join((last_report or {}).get("breaches") or ["unknown breach"])
+        metrics.phase("runtime_validation", "failed")
+        metrics.alert(
+            "runtime",
+            "Runtime circuit breaker opened",
+            namespace=namespace,
+            breaches=breaches,
+        )
+        log_event(
+            logger,
+            40,
+            "ALERT Runtime circuit breaker opened",
+            namespace=namespace,
+            breaches=breaches,
+        )
         raise DeploymentError(f"Runtime circuit breaker opened: {breaches}")
 
     async def _ensure_runtime_secret(
@@ -1972,9 +2663,10 @@ spec:
         if current_dev is None or not current_dev.current_image_tag:
             return
         overlay_path = "overlays/dev/kustomization.yaml"
-        await self.gitlab.commit_files(
+        await self._commit_gitops_files_safely(
             app.gitlab_project_id,
-            "main",
+            app.name,
+            "rollback-dev-validation",
             f"Rollback {app.name} DEV after failed validation",
             {
                 overlay_path: self._promotion_overlay(
@@ -1997,6 +2689,169 @@ spec:
             if not self._is_argocd_operation_in_progress_error(str(exc)):
                 raise
             return await self._wait_for_argocd_operation(name)
+
+    async def _argocd_status_snapshot(self, name: str) -> dict:
+        try:
+            status = await self.argocd.get_status(name)
+            log_event(
+                logger,
+                20,
+                "ArgoCD application status",
+                app=name,
+                sync_status=status.get("sync_status"),
+                health_status=status.get("health_status"),
+                images=len(status.get("images") or []),
+            )
+            return status
+        except ArgoCDError as exc:
+            log_event(logger, 30, "ArgoCD status read after sync failed", app=name, error=exc)
+            return {}
+
+    async def _verify_rollback_runtime(
+        self,
+        app: Application,
+        environment_name: str,
+        namespace: str,
+        argocd_app_name: str,
+    ) -> dict:
+        status = await self._argocd_status_snapshot(argocd_app_name)
+        if status.get("sync_status") != "Synced" or status.get("health_status") not in {
+            "Healthy",
+            "Progressing",
+            None,
+        }:
+            raise DeploymentError(
+                "ArgoCD rollback verification failed: "
+                f"sync={status.get('sync_status')}, health={status.get('health_status')}."
+            )
+
+        verification: dict = {"argocd": status}
+        if not self.rancher:
+            verification["runtime"] = {
+                "checked": False,
+                "reason": "Rancher client is not configured.",
+            }
+            return verification
+
+        try:
+            snapshot = await self.rancher.runtime_snapshot(namespace, app.name, tail_lines=120)
+        except RancherError as exc:
+            raise DeploymentError(
+                f"Rollback runtime verification failed through Rancher: {exc}"
+            ) from exc
+
+        runtime_report = evaluate_runtime_circuit(snapshot)
+        for pod in snapshot.get("pods") or []:
+            log_event(
+                logger,
+                20,
+                "Rollback test pod status",
+                namespace=namespace,
+                pod=pod.get("name"),
+                phase=pod.get("phase"),
+                ready=pod.get("ready"),
+                restarts=pod.get("restart_count"),
+            )
+        verification["runtime"] = runtime_report
+        verification["environment"] = environment_name
+        if not runtime_report["ok"]:
+            breaches = ", ".join(runtime_report.get("breaches") or ["unknown breach"])
+            raise DeploymentError(f"Rollback runtime verification failed: {breaches}")
+        return verification
+
+    async def _run_healthcheck_probe(
+        self,
+        app: Application,
+        environment_name: str,
+        namespace: str,
+        argocd_app_name: str,
+        *,
+        should_sync: bool,
+        tail_lines: int,
+        iteration: int,
+    ) -> dict:
+        failures: list[str] = []
+        if should_sync:
+            try:
+                await self._sync_argocd_application(argocd_app_name)
+            except ArgoCDError as exc:
+                failures.append(f"ArgoCD sync failed: {exc}")
+
+        argocd_status = await self._argocd_status_snapshot(argocd_app_name)
+        if argocd_status.get("sync_status") != "Synced":
+            failures.append(f"ArgoCD sync_status={argocd_status.get('sync_status')}")
+        if argocd_status.get("health_status") not in {"Healthy", "Progressing"}:
+            failures.append(f"ArgoCD health_status={argocd_status.get('health_status')}")
+
+        runtime: dict = {
+            "checked": False,
+            "circuit_breaker": {
+                "ok": False,
+                "breaches": ["Rancher client is not configured."],
+                "ready_pods": 0,
+                "pod_count": 0,
+            },
+            "pods": [],
+            "services": [],
+        }
+        if not self.rancher:
+            failures.append("Rancher client is not configured.")
+        else:
+            try:
+                snapshot = await self.rancher.runtime_snapshot(
+                    namespace,
+                    app.name,
+                    tail_lines=tail_lines,
+                )
+            except RancherError as exc:
+                failures.append(f"Rancher runtime snapshot failed: {exc}")
+            else:
+                circuit = evaluate_runtime_circuit(snapshot)
+                services = snapshot.get("services") or []
+                runtime = {
+                    "checked": True,
+                    "cluster": snapshot.get("cluster"),
+                    "namespace": snapshot.get("namespace"),
+                    "circuit_breaker": circuit,
+                    "pods": snapshot.get("pods") or [],
+                    "services": services,
+                    "events": snapshot.get("events") or [],
+                }
+                if not circuit["ok"]:
+                    failures.extend(f"Runtime validation: {item}" for item in circuit["breaches"])
+                if not services:
+                    failures.append("No Kubernetes Service found for application.")
+                for pod in snapshot.get("pods") or []:
+                    log_event(
+                        logger,
+                        20,
+                        "Continuous healthcheck pod status",
+                        environment=environment_name,
+                        namespace=namespace,
+                        pod=pod.get("name"),
+                        phase=pod.get("phase"),
+                        ready=pod.get("ready"),
+                        restarts=pod.get("restart_count"),
+                    )
+                for service in services:
+                    log_event(
+                        logger,
+                        20,
+                        "Continuous healthcheck service status",
+                        environment=environment_name,
+                        namespace=namespace,
+                        service=service.get("name"),
+                        service_type=service.get("type"),
+                        ports=len(service.get("ports") or []),
+                    )
+
+        return {
+            "iteration": iteration,
+            "status": "healthy" if not failures else "degraded",
+            "argocd": argocd_status,
+            "runtime": runtime,
+            "failures": failures,
+        }
 
     async def _wait_for_argocd_operation(self, name: str) -> dict:
         last_status: dict = {}
@@ -2148,6 +3003,12 @@ spec:
     @staticmethod
     def _gitops_project_name(app_name: str) -> str:
         return f"{app_name}-gitops"
+
+    @staticmethod
+    def _temporary_gitops_branch(app_name: str, purpose: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "-", app_name.lower()).strip("-") or "app"
+        normalized_purpose = re.sub(r"[^a-z0-9]+", "-", purpose.lower()).strip("-") or "deploy"
+        return f"deployhub/{slug}/{normalized_purpose}-{int(time.time())}-{uuid4().hex[:8]}"
 
     @staticmethod
     def _environment_plan(sid: str, dev_namespace: str | None) -> list[dict[str, object]]:
